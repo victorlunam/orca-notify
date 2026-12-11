@@ -162,8 +162,20 @@ missing key, or a failing list command aborts the install before the service sta
 restarts it after `systemctl enable --now` so the new tree is what stays up.
 
 `--pair` runs `orca-ide pair --address <host:port>` as `--orca-user`, then
-`orca-ide environment add --name <env-name>` as `orca-notify`. The pairing link
-is not printed. See `scripts/install.sh --help`.
+`orca-ide environment add --name <env-name> --pairing-code ...` as `orca-notify`.
+The installer does not print or log the pairing link. The link is an argument of
+that `orca-ide` process for the short time the command runs, so it is visible in
+process listings. On a multi-user host, mount `/proc` with `hidepid=2` so one
+user cannot read another user's process arguments. See `scripts/install.sh --help`.
+
+### Upgrades
+
+Re-run `scripts/install.sh` with the new `--tag`. A same-tag reinstall keeps the
+previous tree until `selftest` passes and puts that tree back if `selftest` fails.
+
+Pass `--keep-config` when upgrading a host whose `config.toml` has a customized
+`list_cmd` or any other local settings. Without that flag the script rewrites
+`config.toml` from the install flags.
 
 ### Manual install
 

@@ -30,14 +30,52 @@ STAGE=""
 CRED_DIR=""
 SECRET_FILE=""
 CODE_DIR=""
+DEST=""
+BACKUP=""
+CURRENT_TMP=""
+PREVIOUS_CURRENT=""
 
 die() {
   echo "install.sh: $*" >&2
   exit 1
 }
 
+swap_current() {
+  local target="$1"
+  CURRENT_TMP="${PREFIX}/.current.$$"
+  ln -s "$target" "$CURRENT_TMP"
+  mv -T "$CURRENT_TMP" "${PREFIX}/current"
+  CURRENT_TMP=""
+}
+
+restore_previous_install() {
+  local failed target
+  if [[ -z "$BACKUP" || ! -e "$BACKUP" || -z "$DEST" ]]; then
+    BACKUP=""
+    return 0
+  fi
+  failed="${DEST}.failed.$$"
+  if [[ -e "$DEST" ]]; then
+    mv "$DEST" "$failed"
+  fi
+  mv "$BACKUP" "$DEST"
+  BACKUP=""
+  rm -rf "$failed"
+  target="$DEST"
+  if [[ -n "$PREVIOUS_CURRENT" ]]; then
+    target="$PREVIOUS_CURRENT"
+  fi
+  swap_current "$target"
+}
+
 cleanup() {
   unset KEY || true
+  if [[ -n "$BACKUP" ]]; then
+    restore_previous_install || true
+  fi
+  if [[ -n "$CURRENT_TMP" ]]; then
+    rm -f "$CURRENT_TMP"
+  fi
   if [[ -n "$STAGE" && -d "$STAGE" ]]; then
     rm -rf "$STAGE"
   fi
@@ -160,13 +198,15 @@ if [[ "$HELP" -eq 1 ]]; then
   exit 0
 fi
 
+[[ "$TAG" =~ ^[A-Za-z0-9._+-]+$ ]] || die "--tag must be a single path segment (letters, digits, . _ + -)"
+[[ "$TAG" =~ ^\.+$ ]] && die "--tag must not be only dots"
+
 [[ "${EUID}" -eq 0 ]] || die "must be run as root (try sudo)"
 
 if [[ -z "$HOST" ]]; then
   HOST="$(hostname -s 2>/dev/null || hostname)"
 fi
 
-[[ "$TAG" =~ ^[A-Za-z0-9._+-]+$ ]] || die "--tag must be a single path segment (letters, digits, . _ + -)"
 [[ -n "$ENV_NAME" && "$ENV_NAME" != *$'\n'* && "$ENV_NAME" != -* ]] || die "--env-name is empty or invalid"
 [[ -n "$HOST" && "$HOST" != *$'\n'* ]] || die "--host is empty or invalid"
 [[ -n "$REPO" && "$REPO" != *$'\n'* ]] || die "--repo is empty or invalid"
@@ -189,6 +229,10 @@ else
   [[ -d "$LOCAL_DIR" ]] || die "--local-dir is not a directory: ${LOCAL_DIR}"
   LOCAL_DIR="$(readlink -f "$LOCAL_DIR")"
   [[ -d "${LOCAL_DIR}/src/orca_notify" ]] || die "--local-dir does not contain src/orca_notify"
+fi
+
+if [[ -L "$PREFIX" || -L "$ETC" || -L "$STATE" ]]; then
+  die "refusing to use a symlink for ${PREFIX}, ${ETC}, or ${STATE}"
 fi
 
 if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
@@ -218,7 +262,9 @@ chown -R root:root "$STAGE"
 chmod -R u+rwX,go+rX,go-w "$STAGE"
 
 DEST="${PREFIX}/${TAG}"
-BACKUP=""
+if [[ -L "${PREFIX}/current" ]]; then
+  PREVIOUS_CURRENT="$(readlink "${PREFIX}/current")"
+fi
 if [[ -e "$DEST" ]]; then
   BACKUP="${DEST}.bak.$$"
   mv "$DEST" "$BACKUP"
@@ -226,14 +272,12 @@ fi
 if ! mv "$STAGE" "$DEST"; then
   if [[ -n "$BACKUP" && ! -e "$DEST" ]]; then
     mv "$BACKUP" "$DEST"
+    BACKUP=""
   fi
   die "could not move the install tree into ${DEST}"
 fi
 STAGE=""
-if [[ -n "$BACKUP" ]]; then
-  rm -rf "$BACKUP"
-fi
-ln -sfn "$DEST" "${PREFIX}/current"
+swap_current "$DEST"
 
 install -d -o root -g root -m 0755 "$ETC"
 
@@ -389,9 +433,13 @@ if [[ "$PAIR" -eq 1 ]]; then
     SECRET_FILE=""
     die "pairing failed: orca-ide pair exited ${pair_status}"
   fi
-  # Private directory, not /tmp: the sticky /tmp bit stops root from writing a
-  # file owned by another user, and stops that user from unlinking a root file.
-  CODE_DIR="$(mktemp -d)"
+  # Prefer /run (mode 0700, not a world-writable sticky directory). Fall back to
+  # mktemp's default directory only when /run is missing or not writable.
+  if [[ -d /run && -w /run ]]; then
+    CODE_DIR="$(mktemp -d -p /run orca-notify-pair.XXXXXX)"
+  else
+    CODE_DIR="$(mktemp -d)"
+  fi
   chmod 0700 "$CODE_DIR"
   code_file="${CODE_DIR}/code"
   : >"$code_file"
@@ -471,12 +519,17 @@ CRED_DIR=""
 if [[ "$selftest_status" -ne 0 ]] \
   || ! grep -qx 'credential: ok' "$selftest_log" \
   || ! grep -qx 'webhook_url: ok' "$selftest_log"; then
+  restore_previous_install
   echo "install.sh: selftest failed; the service was not started" >&2
   cat "$selftest_log" >&2
   rm -f "$selftest_log"
   exit 1
 fi
 rm -f "$selftest_log"
+if [[ -n "$BACKUP" ]]; then
+  rm -rf "$BACKUP"
+  BACKUP=""
+fi
 echo "install.sh: selftest ok"
 
 if [[ "$NO_START" -eq 0 ]]; then
