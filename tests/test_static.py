@@ -95,6 +95,11 @@ def test_systemd_unit_is_hardened() -> None:
     ):
         assert re.search(rf"^{re.escape(line)}$", unit, re.M), line
     assert re.search(r"^# Environment=\"ORCA_LIST_CMD=", unit, re.M)
+    assert "Environment=PYTHONPATH=/opt/orca-notify/current/src" in unit
+    assert (
+        "ExecStart=/usr/bin/python3 -m orca_notify run --config /etc/orca-notify/config.toml"
+        in unit
+    )
 
 
 def test_no_ci_workflows() -> None:
@@ -137,6 +142,14 @@ def _text_files() -> list[tuple[Path, str]]:
         except UnicodeDecodeError:
             continue
     return out
+
+
+def test_hygiene_scan_includes_shell_scripts() -> None:
+    scanned = {rel.as_posix() for rel, _text in _text_files()}
+    shells = sorted((ROOT / "scripts").glob("*.sh"))
+    assert [path.name for path in shells] == ["check.sh", "install.sh", "uninstall.sh"]
+    for path in shells:
+        assert path.relative_to(ROOT).as_posix() in scanned
 
 
 def test_public_repo_hygiene_generic_detectors() -> None:

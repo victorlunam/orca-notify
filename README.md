@@ -114,11 +114,64 @@ Unknown keys are rejected, so a secret cannot slip into this file by accident.
 The state file's `saved_at` doubles as a liveness heartbeat (rewritten at least every 5 minutes),
 so a restart after a long quiet period keeps its confirmed states instead of re-baselining.
 
-## Install (systemd)
+## Install
+
+`scripts/install.sh` installs a pinned tree at `/opt/orca-notify/<tag>`, points
+`/opt/orca-notify/current` at it, writes `/etc/orca-notify/config.toml` and
+`/etc/orca-notify/webhook.env`, installs `systemd/orca-notify.service`, runs
+`selftest`, and enables the service. It must run as root. Re-running it replaces
+that tag's tree and reloads systemd. An existing `webhook.env` is kept unless
+`--key-file` is set. `--keep-config` leaves an existing `config.toml` in place.
+
+The webhook key is not a command-line flag. Pass `--key-file` (raw key, or one
+`ORCA_NOTIFY_KEY=` line) or type it at the silent prompt. The file is written
+mode `0600` under `umask 077`.
+
+```sh
+sudo ./scripts/install.sh \
+  --tag v0.2.0 \
+  --webhook-url 'https://hooks.example.com/webhook' \
+  --env-name orca-local \
+  --host build-vm-1
+```
+
+| Flag | Meaning |
+|---|---|
+| `--tag` | Git tag or branch (env `ORCA_NOTIFY_TAG`, default `v0.2.0`) |
+| `--repo` | Clone URL (env `ORCA_NOTIFY_REPO`) |
+| `--local-dir` | Copy a local checkout instead of cloning |
+| `--webhook-url` | `https://` URL (env `ORCA_NOTIFY_WEBHOOK_URL`) |
+| `--env-name` | Orca environment (env `ORCA_NOTIFY_ENV_NAME`, default `orca-local`) |
+| `--host` | Host label (env `ORCA_NOTIFY_HOST`, default: short hostname) |
+| `--key-file` | Read the webhook key from a file |
+| `--keep-config` | Do not overwrite `config.toml` |
+| `--no-start` | Reload systemd and run selftest, but do not enable or start |
+| `--pair` | Pair with an Orca server (needs `--orca-user` and `--orca-address`) |
+
+The generated `config.toml` holds `webhook_url`, `host`, and
+
+```toml
+list_cmd = ["orca-ide", "agent", "list", "--environment", "orca-local", "--json"]
+```
+
+with your `--env-name` in place of `orca-local`. No secrets are written there.
+`selftest` runs as `orca-notify` with `CREDENTIALS_DIRECTORY` pointed at a copy of
+the key file (the same `webhook` credential the unit loads). A bad config, a
+missing key, or a failing list command aborts the install before the service starts.
+`--no-start` still runs that check. If the service was already running, the script
+restarts it after `systemctl enable --now` so the new tree is what stays up.
+
+`--pair` runs `orca-ide pair --address <host:port>` as `--orca-user`, then
+`orca-ide environment add --name <env-name>` as `orca-notify`. The pairing link
+is not printed. See `scripts/install.sh --help`.
+
+### Manual install
 
 ```sh
 # 1. System user whose home is the state directory
-sudo useradd --system --home-dir /var/lib/orca-notify --shell /usr/sbin/nologin orca-notify
+sudo useradd --system --home-dir /var/lib/orca-notify --create-home \
+  --shell /usr/sbin/nologin orca-notify
+sudo chmod 0700 /var/lib/orca-notify
 
 # 2. Code (pin a release tag)
 sudo mkdir -p /opt/orca-notify
@@ -130,16 +183,44 @@ sudo install -d -m 0755 /etc/orca-notify
 sudo install -m 0644 systemd/config.toml.example /etc/orca-notify/config.toml   # then edit
 sudo install -m 0644 systemd/orca-notify.service /etc/systemd/system/
 
-# 4. Webhook key (see below), then
-sudo systemctl daemon-reload
-sudo -u orca-notify env HOME=/var/lib/orca-notify PYTHONPATH=/opt/orca-notify/current/src \
+# 4. Webhook key (see below), then check the credential the unit will load
+cred="$(sudo mktemp -d)"
+sudo chown orca-notify:orca-notify "$cred"
+sudo install -m 0600 -o orca-notify -g orca-notify \
+  /etc/orca-notify/webhook.env "$cred/webhook"
+sudo -u orca-notify env HOME=/var/lib/orca-notify \
+  PYTHONPATH=/opt/orca-notify/current/src \
+  CREDENTIALS_DIRECTORY="$cred" \
   python3 -m orca_notify selftest --config /etc/orca-notify/config.toml
+sudo rm -rf "$cred"
+sudo systemctl daemon-reload
 sudo systemctl enable --now orca-notify
 journalctl -u orca-notify -f
 ```
 
-The unit runs as `orca-notify` with `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`,
-`PrivateTmp`, and a 0700 `StateDirectory`.
+The unit runs as `orca-notify` with `PYTHONPATH=/opt/orca-notify/current/src`,
+`NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, and a
+0700 `StateDirectory`. `ExecStart` is `python3 -m orca_notify run --config
+/etc/orca-notify/config.toml`.
+
+## Uninstall
+
+```sh
+sudo ./scripts/uninstall.sh
+sudo ./scripts/uninstall.sh --purge
+```
+
+Without `--purge`, the unit, `/opt/orca-notify`, and `/etc/orca-notify` (including
+`webhook.env`) are removed. The system user and `/var/lib/orca-notify` stay, so a
+later install keeps pairing material and outbox state. `--purge` also deletes
+`/var/lib/orca-notify` and the `orca-notify` user.
+
+If this host was paired, revoke the device as the Orca user:
+
+```sh
+orca-ide pair devices
+orca-ide pair revoke <device-id>
+```
 
 ### Webhook key
 
