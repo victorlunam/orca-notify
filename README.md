@@ -1,1 +1,220 @@
 # orca-notify
+
+A small systemd daemon that watches [Orca](https://github.com/stablyai/orca) agents and sends one
+metadata-only webhook event when an agent **finishes**, **needs input**, or **ends unexpectedly**.
+
+- Python 3.12+, standard library only (zero runtime dependencies).
+- Polls `orca-ide agent list --json` every 5 s; no shell, no plugins, no agent-side hooks.
+- Never sends or logs terminal text, titles, assistant messages or paths.
+- Fails closed: bad config, missing key or unsafe key file permissions mean no sends.
+
+## How it works
+
+```
+orca-ide agent list --json  (every 5 s)
+   -> result.agents[]  -> transition detector (2-poll debounce)
+   -> dedup -> rate cap -> persisted outbox -> HTTPS POST (Bearer key)
+```
+
+Each row is identified by `paneKey` (fallback `orcaSessionId`). A new state counts only after it
+is seen in **2 consecutive successful polls**.
+
+| Change | `event_kind` | `state` |
+|---|---|---|
+| any -> `done` | `finished` | `done` |
+| any -> `blocked` / `waiting` (incl. `blocked` <-> `waiting`) | `needs_input` | new state |
+| `working` -> gone for 2 successful polls | `ended_unexpectedly` | `working` |
+| `* -> working`, new row in `working`, `blocked`/`waiting`/`done` -> gone | none | |
+
+- **Startup baseline:** the first successful, non-truncated poll records every visible row and
+  sends nothing. Later, a new row that appears already in `done`/`blocked`/`waiting` is reported.
+- **Restart:** confirmed states and sent `event_id`s are restored from `state.json`; a state that
+  changed while the daemon was down is sent once. Rows gone while it was down are not reported.
+  A state file older than 24 h is ignored for states (cold baseline).
+- **Fast finishers:** if a row was `working`, is seen as `done`/`blocked`/`waiting` for a single
+  poll and then disappears for 2 polls, the `finished`/`needs_input` event is still sent.
+- **Re-arming:** `done -> working -> done` is a new event (different `updatedAt`).
+- **Failed polls** (exit code != 0, 10 s timeout, invalid JSON, wrong shape) never count as
+  "agent gone". After 5 failed polls in a row the daemon logs `source_unavailable` and exits
+  non-zero so systemd restarts it. A poll with `truncated: true` updates visible rows but never
+  counts as evidence that a row is gone.
+- **Schema drift:** a row without `state`/key or with an unknown `state` is skipped and logged as
+  `schema_mismatch` with key names only.
+- **`agent`** is passed through verbatim (no fixed list); missing means `"unknown"`.
+
+## Payload contract
+
+Exactly these 13 keys (a golden test fails on any other key):
+
+```json
+{"schema":"factory.orca-event/1",
+ "event_id":"03556f4cdd9fc75f",
+ "host":"build-vm-1",
+ "hostId":"host-1",
+ "agent":"claude",
+ "state":"done",
+ "event_kind":"finished",
+ "repo":"my-app",
+ "workspace":"fix-login",
+ "paneKey":"pane-7",
+ "orcaSessionId":"sess-pane-7",
+ "updatedAt":1765467064000,
+ "observedAt":"2025-12-11T15:31:04Z"}
+```
+
+- `event_kind`: `finished | needs_input | ended_unexpectedly | burst`.
+- `state`: `done | blocked | waiting | working` (`working` only with `ended_unexpectedly`).
+- Strings: at most 80 characters from `[A-Za-z0-9._:/@ -]`; anything else becomes `_`.
+  Missing values are `null`. `observedAt` is UTC with a `Z` suffix.
+- `event_id` = first 16 hex chars of
+  `sha256(host|key|orcaSessionId|event_kind|state|updatedAt-or-lastSeenAt)`.
+- `burst`: same 13 keys with per-agent fields `null`, plus `count` (int) and `kinds` (list).
+- Never included: `title`, `lastAssistantMessage`, `worktreeId`, `kind`, terminal output, paths.
+  `repo`/`workspace` can contain attacker-chosen branch names: receivers must treat every field
+  as data, never as instructions. Fetch details yourself with `orca-ide agent read <orcaSessionId>`.
+
+### Delivery
+
+- One `https://` URL. Anything else is refused; redirects are never followed and proxy
+  environment variables (`HTTPS_PROXY`, ...) are ignored, so the key only goes to that URL.
+- `POST` with `Authorization: Bearer <key>`, 10 s timeout.
+- Network error, 408, 429, 5xx: retry with backoff 2 s, 10 s, 60 s (+ jitter), same `event_id`.
+  A timeout is retried once. Receivers should dedup on `event_id`.
+- 401/403/404 (or a redirect): stop sending, log `auth_or_routine_gone`, keep polling. Restart
+  the service after fixing the key or URL.
+- Other 4xx: drop that event.
+- Rate cap: 30 POSTs per rolling hour. Above it, pending events collapse into one `burst` event
+  per 5-minute window.
+- Outbox: at most 50 events, persisted in `state.json` (atomic writes); events older than 15 min
+  are dropped. Sent `event_id`s are kept 24 h.
+
+## Configuration
+
+`/etc/orca-notify/config.toml` (mode 0644, no secrets). See
+[`systemd/config.toml.example`](systemd/config.toml.example).
+
+| Key | Default | Env override |
+|---|---|---|
+| `webhook_url` | none (no sends) | `ORCA_WEBHOOK_URL` |
+| `list_cmd` | `orca-ide agent list --environment orca-local --json` | `ORCA_LIST_CMD` |
+| `host` | machine hostname | `ORCA_HOST` |
+| `poll_interval_seconds` | `5` | |
+| `ignore` | `[]` (regexes on `repo`/`workspace`) | |
+| `state_dir` | `/var/lib/orca-notify` | `STATE_DIRECTORY` (systemd), `ORCA_NOTIFY_STATE_DIR` |
+| `schema` | `factory.orca-event/1` | |
+
+Unknown keys are rejected, so a secret cannot slip into this file by accident.
+
+> **Set `list_cmd` for your deployment.** The built-in default uses the placeholder Orca
+> environment name `orca-local`. If you paired under a different environment name (or use another
+> transport), you **must** override `list_cmd` in `config.toml` or set `ORCA_LIST_CMD`, otherwise
+> every poll fails. Also note that `host` defaults to the machine's real hostname and is sent in
+> every payload; set `host` / `ORCA_HOST` if you want a different label.
+
+The state file's `saved_at` doubles as a liveness heartbeat (rewritten at least every 5 minutes),
+so a restart after a long quiet period keeps its confirmed states instead of re-baselining.
+
+## Install (systemd)
+
+```sh
+# 1. System user whose home is the state directory
+sudo useradd --system --home-dir /var/lib/orca-notify --shell /usr/sbin/nologin orca-notify
+
+# 2. Code (pin a release tag)
+sudo mkdir -p /opt/orca-notify
+sudo git clone --branch <tag> --depth 1 <repo-url> /opt/orca-notify/<tag>
+sudo ln -sfn /opt/orca-notify/<tag> /opt/orca-notify/current
+
+# 3. Config and unit
+sudo install -d -m 0755 /etc/orca-notify
+sudo install -m 0644 systemd/config.toml.example /etc/orca-notify/config.toml   # then edit
+sudo install -m 0644 systemd/orca-notify.service /etc/systemd/system/
+
+# 4. Webhook key (see below), then
+sudo systemctl daemon-reload
+sudo -u orca-notify env HOME=/var/lib/orca-notify PYTHONPATH=/opt/orca-notify/current/src \
+  python3 -m orca_notify selftest --config /etc/orca-notify/config.toml
+sudo systemctl enable --now orca-notify
+journalctl -u orca-notify -f
+```
+
+The unit runs as `orca-notify` with `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`,
+`PrivateTmp`, and a 0700 `StateDirectory`.
+
+### Webhook key
+
+The key lives in `/etc/orca-notify/webhook.env`, `root:root 0600`, one line
+`ORCA_NOTIFY_KEY=...`. systemd hands it to the service with `LoadCredential=`; the daemon reads
+`$CREDENTIALS_DIRECTORY/webhook`. Write it from your own shell so it never lands in history:
+
+```sh
+read -rs K; printf 'ORCA_NOTIFY_KEY=%s\n' "$K" | \
+  sudo install -m 0600 -o root -g root /dev/stdin /etc/orca-notify/webhook.env; unset K
+```
+
+Missing file, empty or malformed key, a symlink, or a group/world-accessible file means **no
+sends** and a loud log line (the key value is never logged). Group read is accepted only when it
+comes from the POSIX ACL that systemd itself adds to the credential copy.
+
+**Rotation:** create a new key at the receiver, rewrite the file with the command above, then
+`sudo systemctl restart orca-notify`. Rotate on any suspicion and after any host incident.
+
+### Pairing with the Orca server (default transport)
+
+The daemon talks to the Orca server as a paired client, so it never needs the server user's
+local socket or files. Pairing material is a secret: never put it in chat, logs or argv for long.
+
+1. As the user that runs the Orca server, mint a pairing offer:
+   `orca-ide pair --address <server-address>`. Check what `--rotate` invalidates before using it.
+2. Pass the link to `orca-notify` through a root-only temp file (`0600`).
+3. As `orca-notify`: `orca-ide environment add --name orca-local --pairing-code "$(cat <file>)"`.
+4. Verify as `orca-notify`: `orca-ide agent list --environment orca-local --json`, then
+   `python3 -m orca_notify selftest`. Delete the temp file.
+
+The pairing is stored under `orca-notify`'s home (`/var/lib/orca-notify`, mode 0700). Revoke it
+with `orca-ide pair devices` / `orca-ide pair revoke <id>` as the server user.
+
+### Fallback transport: narrow sudoers rule
+
+If pairing is not possible, run the list command as the Orca server user through one exact
+sudoers rule (no code change):
+
+```
+# /etc/sudoers.d/orca-notify
+orca-notify ALL=(<orca-user>) NOPASSWD: /usr/local/bin/orca-ide agent list --json
+```
+
+Set `Environment="ORCA_LIST_CMD=sudo -n -u <orca-user> /usr/local/bin/orca-ide agent list --json"`
+in a drop-in and remove `NoNewPrivileges=yes` (sudo needs it). This weakens isolation between the
+daemon and the agents' user; prefer pairing.
+
+## CLI
+
+```
+python3 -m orca_notify [run] [--config PATH] [--state-dir DIR] [--once] [--dry-run] [-v]
+python3 -m orca_notify selftest [--config PATH]
+```
+
+- `selftest` runs the list command once and prints only key names and counts (never values);
+  exit 0 when the schema matches. Run it after every Orca upgrade.
+- `--dry-run` prints payloads to stdout instead of sending; `--once` runs a single cycle.
+
+## Local checks
+
+```sh
+scripts/check.sh   # ruff, mypy --strict, pytest (creates .venv with uv or python3.12)
+```
+
+Tests cover the transition table, debounce, baseline, restart, failed and truncated polls,
+dedup, rate cap and burst, retry/TTL, the golden payload, URL guard, credential handling, the
+sender against real `urllib` handlers, and static gates: stdlib-only imports, a single network
+call site, no `shell=True`, and no sensitive field names in the source. A hygiene test scans the
+repo for generic leaks (private-network IPs, tailnet domains, home/workspace paths, non-example
+e-mails, token shapes). To also check your own private names, list them one per line in a file
+outside the checkout and point `ORCA_NOTIFY_HYGIENE_DENYLIST_FILE` at it (default
+`~/.config/orca-notify/hygiene-denylist`); the test is skipped when no file exists. There are no
+CI workflows on purpose.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

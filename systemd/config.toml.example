@@ -1,0 +1,18 @@
+# /etc/orca-notify/config.toml - non-secret settings only (mode 0644).
+# The webhook key never goes here; it lives in /etc/orca-notify/webhook.env (root:root 0600).
+
+# Exactly one https:// URL. http://, redirects and anything else are refused.
+webhook_url = "https://hooks.example.com/webhook"
+
+# Command that prints Orca's agent list as JSON. Split with shlex, run without a shell.
+# The ORCA_LIST_CMD environment variable overrides this value.
+list_cmd = "orca-ide agent list --environment orca-local --json"
+
+# Label sent as "host" in every event. Default: the machine hostname. ORCA_HOST overrides it.
+# host = "build-vm-1"
+
+poll_interval_seconds = 5
+
+# Regexes matched against repo and workspace; matching agents are never reported.
+ignore = []
+# ignore = ["^scratch-", "-worker-[0-9]+$"]

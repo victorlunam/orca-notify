@@ -1,0 +1,15 @@
+{
+  "schema": "factory.orca-event/1",
+  "event_id": "03556f4cdd9fc75f",
+  "host": "build-vm-1",
+  "hostId": "host-1",
+  "agent": "claude",
+  "state": "done",
+  "event_kind": "finished",
+  "repo": "my-app",
+  "workspace": "fix-login",
+  "paneKey": "pane-7",
+  "orcaSessionId": "sess-pane-7",
+  "updatedAt": 1765467064000,
+  "observedAt": "2025-12-11T15:31:04Z"
+}
