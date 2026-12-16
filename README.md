@@ -159,7 +159,7 @@ directory (for example under the state dir). The daemon resolves ids through a
 
 `/etc/orca-notify/subscriptions.toml` (mode `0644`, no secrets). See
 [`systemd/subscriptions.toml.example`](systemd/subscriptions.toml.example). The file is
-re-read when its mtime changes. A broken file is rejected as a whole: the last valid
+re-read when its bytes change. A broken file is rejected as a whole: the last valid
 snapshot stays in use and one error is logged. Entries use only these fields:
 
 | Field | Meaning |

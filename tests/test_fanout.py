@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -236,7 +237,10 @@ def test_subscription_reload_resumes_a_stopped_target(tmp_path: Path) -> None:
     )
     run_all(daemon, 3)
     assert len(first.sent) == 1
+    st = subs.stat()
     subs.write_text(subs.read_text() + "# reload\n")
+    os.utime(subs, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert subs.stat().st_mtime_ns == st.st_mtime_ns
     resumed = Sink()
     assert daemon._fanout is not None
     daemon._fanout._delivers["team-a"] = resumed

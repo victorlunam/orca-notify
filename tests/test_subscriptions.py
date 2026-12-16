@@ -69,22 +69,43 @@ def test_validate_rejects_the_whole_document(document: object) -> None:
         validate_document(document, TARGETS)  # type: ignore[arg-type]
 
 
+def _rewrite_keeping_mtime(path: Path, text: str) -> None:
+    """Rewrite without advancing mtime, as a coarse-timestamp filesystem would."""
+    st = path.stat()
+    path.write_text(text)
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert path.stat().st_mtime_ns == st.st_mtime_ns
+
+
 def test_bad_reload_keeps_last_good(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     path = tmp_path / "subscriptions.toml"
     path.write_text('[[subscriptions]]\ntarget = "team-a"\nrepo = "my-app"\n')
     store = FileSubscriptionStore(path, TARGETS)
     assert store.load() is True
     assert store.list() == (Subscription("team-a", "my-app"),)
-    path.write_text('[[subscriptions]]\ntarget = "nope"\nrepo = "my-app"\n')
-    os.utime(path, (path.stat().st_atime, path.stat().st_mtime + 5))
+    _rewrite_keeping_mtime(path, '[[subscriptions]]\ntarget = "nope"\nrepo = "my-app"\n')
     caplog.set_level(logging.ERROR)
     assert store.load() is False
     assert store.list() == (Subscription("team-a", "my-app"),)
     assert "subscriptions_rejected" in caplog.text
     assert "keep_last_good" in caplog.text
+    assert store.load() is False
     with pytest.raises(SubscriptionError, match="unknown_target"):
         store.validate({"subscriptions": [{"target": "nope", "repo": "my-app"}]})
     assert store.list() == (Subscription("team-a", "my-app"),)
+
+
+def test_same_mtime_content_change_reloads(tmp_path: Path) -> None:
+    path = tmp_path / "subscriptions.toml"
+    original = '[[subscriptions]]\ntarget = "team-a"\nrepo = "my-app"\n'
+    path.write_text(original)
+    store = FileSubscriptionStore(path, TARGETS)
+    assert store.load() is True
+    _rewrite_keeping_mtime(path, original)
+    assert store.load() is False
+    _rewrite_keeping_mtime(path, '[[subscriptions]]\ntarget = "team-b"\nrepo = "my-app"\n')
+    assert store.load() is True
+    assert store.list() == (Subscription("team-b", "my-app"),)
 
 
 def test_target_without_subscriptions_warns(

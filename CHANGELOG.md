@@ -7,7 +7,8 @@ single webhook: same payloads, state file, rate cap, and credential id `webhook`
 
 - `[[targets]]` plus a subscriptions file (`target`, `repo`, `workspace`). The fan-out loop
   reads a store (`load`, `list`, `validate`); the built-in store is the TOML file, reloaded
-  when its mtime changes. An invalid file is kept out and the last valid snapshot stays.
+  when its contents change (a content hash, so a same-tick rewrite is not missed). An invalid
+  file is kept out and the last valid snapshot stays.
 - Each target has its own 30/hour cap, outbox, and dedup state under `state_dir/targets/<name>/`.
   A global ceiling (default 200/hour) collapses overflow into a per-target burst that lists the
   repos. Unmatched events are dropped with one journal line and a daily count by repo.

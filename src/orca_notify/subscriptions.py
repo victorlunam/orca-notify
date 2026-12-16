@@ -1,7 +1,7 @@
 """Subscription schema and the store the fan-out engine reads.
 
 Entries are only `target`, `repo`, and `workspace`. `FileSubscriptionStore` reads a TOML
-file, reloads it when the mtime changes, and keeps the last valid snapshot when a new
+file, reloads it when the bytes change, and keeps the last valid snapshot when a new
 file is rejected. A later writer can persist that same document (for example under the
 state dir) and the engine does not change: it only calls `load`, `list`, and, for a
 check that must not install anything, `validate`.
@@ -10,6 +10,7 @@ check that must not install anything, `validate`.
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import logging
 import re
 import tomllib
@@ -148,14 +149,11 @@ def validate_document(
     return tuple(entries)
 
 
-def validate_file(path: Path, targets: frozenset[str]) -> tuple[Subscription, ...]:
-    """Read one TOML file and validate it. The reason code never includes file text."""
+def _parse_bytes(data: bytes, targets: frozenset[str]) -> tuple[Subscription, ...]:
     try:
-        text = path.read_text(encoding="utf-8")
-    except FileNotFoundError as exc:
-        raise SubscriptionError("missing") from exc
-    except OSError as exc:
-        raise SubscriptionError("unreadable") from exc
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise SubscriptionError("invalid_toml") from exc
     try:
         parsed: object = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
@@ -163,6 +161,17 @@ def validate_file(path: Path, targets: frozenset[str]) -> tuple[Subscription, ..
     if not isinstance(parsed, dict):
         raise SubscriptionError("bad_shape")
     return validate_document(parsed, targets)
+
+
+def validate_file(path: Path, targets: frozenset[str]) -> tuple[Subscription, ...]:
+    """Read one TOML file and validate it. The reason code never includes file text."""
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError as exc:
+        raise SubscriptionError("missing") from exc
+    except OSError as exc:
+        raise SubscriptionError("unreadable") from exc
+    return _parse_bytes(data, targets)
 
 
 def matching_targets(
@@ -210,19 +219,23 @@ def _matches(
 
 
 class FileSubscriptionStore:
-    """TOML file backed store. Invalid reloads keep the last accepted snapshot."""
+    """TOML file backed store. Invalid reloads keep the last accepted snapshot.
+
+    Change detection hashes the file bytes. mtime alone misses a rewrite that lands in
+    the same timestamp tick, which is normal on filesystems with coarse granularity.
+    """
 
     def __init__(self, path: Path, targets: frozenset[str]) -> None:
         self.path = path
         self._targets = targets
         self._entries: tuple[Subscription, ...] = ()
-        self._mtime_ns: int | None = None
+        self._digest: str | None = None
         self._missing_logged = False
         self._unreadable_logged = False
 
     def load(self) -> bool:
         try:
-            mtime = self.path.stat().st_mtime_ns
+            data = self.path.read_bytes()
         except FileNotFoundError:
             if not self._missing_logged:
                 log.error("subscriptions_missing action=keep_last_good")
@@ -233,16 +246,21 @@ class FileSubscriptionStore:
                 log.error("subscriptions_unreadable errno=%s action=keep_last_good", exc.errno)
                 self._unreadable_logged = True
             return False
-        if mtime == self._mtime_ns:
+        digest = hashlib.sha256(data).hexdigest()
+        if digest == self._digest:
+            self._missing_logged = False
+            self._unreadable_logged = False
             return False
         try:
-            entries = validate_file(self.path, self._targets)
+            entries = _parse_bytes(data, self._targets)
         except SubscriptionError as exc:
             log.error("subscriptions_rejected reason=%s action=keep_last_good", exc)
-            self._mtime_ns = mtime
+            self._digest = digest
+            self._missing_logged = False
+            self._unreadable_logged = False
             return False
         self._entries = entries
-        self._mtime_ns = mtime
+        self._digest = digest
         self._missing_logged = False
         self._unreadable_logged = False
         covered = {entry.target for entry in entries}
