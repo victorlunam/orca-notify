@@ -10,10 +10,10 @@ from pathlib import Path
 
 import pytest
 
-from orca_notify.config import Config, Target
+from orca_notify.config import Config, Target, load_config
 from orca_notify.daemon import Daemon
 from orca_notify.fanout import Fanout
-from orca_notify.outbox import RATE_LIMIT, Delivery, GlobalBudget, Outbox
+from orca_notify.outbox import RATE_LIMIT, Deliver, Delivery, GlobalBudget, Outbox
 from orca_notify.payload import ALLOWED_KEYS, Payload
 from orca_notify.subscriptions import Subscription
 from tests.helpers import poll, row
@@ -214,7 +214,7 @@ def test_stop_is_per_target_and_one_ops_notice(tmp_path: Path) -> None:
     assert daemon.sending_enabled
 
 
-def test_subscription_reload_resumes_a_stopped_target(tmp_path: Path) -> None:
+def test_subscription_reload_does_not_resume_a_stopped_target(tmp_path: Path) -> None:
     subs = tmp_path / "subscriptions.toml"
     subs.write_text('[[subscriptions]]\ntarget = "team-a"\nrepo = "*"\n')
     first = Sink(Delivery.STOP)
@@ -241,12 +241,9 @@ def test_subscription_reload_resumes_a_stopped_target(tmp_path: Path) -> None:
     subs.write_text(subs.read_text() + "# reload\n")
     os.utime(subs, ns=(st.st_atime_ns, st.st_mtime_ns))
     assert subs.stat().st_mtime_ns == st.st_mtime_ns
-    resumed = Sink()
     assert daemon._fanout is not None
-    daemon._fanout._delivers["team-a"] = resumed
     daemon.tick()
-    assert resumed.sent
-    assert resumed.sent[0]["event_kind"] == "finished"
+    assert len(first.sent) == 1
 
 
 def test_fanout_state_is_per_target(tmp_path: Path) -> None:
@@ -283,3 +280,187 @@ def test_store_protocol_is_what_fanout_accepts(tmp_path: Path) -> None:
     fan.begin_cycle()
     fan.route(_payload("other"), 1.0)
     assert store.loads == 1
+
+
+def test_only_changed_url_or_credential_resumes(tmp_path: Path) -> None:
+    store = MemoryStore((Subscription("team-a", "*"), Subscription("team-b", "*")))
+    stopped_a, stopped_b = Sink(Delivery.STOP), Sink(Delivery.STOP)
+    fan = Fanout(
+        _config(tmp_path, _target("team-a"), _target("team-b")),
+        {"team-a": stopped_a, "team-b": stopped_b},
+        store,
+    )
+    fan.begin_cycle()
+    fan.route(_payload(), 0)
+    fan.drain(0)
+    assert len(stopped_a.sent) == 1 and len(stopped_b.sent) == 1
+    idle_a, idle_b = Sink(), Sink()
+    assert fan.update_targets(
+        (_target("team-a"), _target("team-b")), {"team-a": idle_a, "team-b": idle_b}
+    ) == ()
+    fan.drain(1)
+    assert idle_a.sent == [] and idle_b.sent == []
+    live_a = Sink()
+    changed = Target("team-a", "https://hooks.example.com/team-a-2", "team-a")
+    assert fan.update_targets(
+        (changed, _target("team-b")), {"team-a": live_a, "team-b": idle_b}
+    ) == ("team-a",)
+    fan.drain(2)
+    assert [item["event_kind"] for item in live_a.sent] == ["finished"]
+    assert idle_b.sent == []
+    live_b = Sink()
+    changed_b = Target("team-b", "https://hooks.example.com/team-b", "team-b-2")
+    assert fan.update_targets(
+        (changed, changed_b), {"team-a": live_a, "team-b": live_b}
+    ) == ("team-b",)
+    fan.drain(3)
+    assert [item["event_id"] for item in live_b.sent] == ["0123456789abcdef"]
+    added = Sink()
+    new = Target("team-c", "https://hooks.example.com/team-c", "team-c")
+    assert fan.update_targets(
+        (changed, changed_b, new),
+        {"team-a": live_a, "team-b": live_b, "team-c": added},
+    ) == ("team-c",)
+    store.replace((
+        Subscription("team-a", "*"),
+        Subscription("team-b", "*"),
+        Subscription("team-c", "*"),
+    ))
+    fan.begin_cycle()
+    second = _payload()
+    second["event_id"] = "0000000000000002"
+    fan.route(second, 4)
+    fan.drain(4)
+    assert [item["event_id"] for item in added.sent] == ["0000000000000002"]
+
+
+def test_ops_notice_retries_until_the_post_succeeds(tmp_path: Path) -> None:
+    store = MemoryStore((Subscription("team-a", "*"),))
+    ops = Sink()
+    ops.result = Delivery.RETRY
+    fan = Fanout(
+        _config(tmp_path, _target("team-a"), _target("ops"), ops_target="ops"),
+        {"team-a": Sink(Delivery.STOP), "ops": ops},
+        store,
+    )
+    fan.begin_cycle()
+    fan.route(_payload(), 0)
+    fan.drain(0)
+    assert len(ops.sent) == 1
+    assert ops.sent[0]["event_kind"] == "target_stopped"
+    assert ops.sent[0]["target"] == "team-a"
+    fan.drain(1)
+    assert len(ops.sent) == 1
+    ops.result = Delivery.DELIVERED
+    fan.drain(2)
+    assert len(ops.sent) == 2
+    fan.drain(100)
+    assert len(ops.sent) == 2
+
+
+def test_missing_credential_sends_one_ops_notice(tmp_path: Path) -> None:
+    store = MemoryStore((Subscription("team-a", "*"),))
+    ops = Sink()
+    fan = Fanout(
+        _config(tmp_path, _target("team-a"), _target("ops"), ops_target="ops"),
+        {"team-a": None, "ops": ops},
+        store,
+    )
+    fan.begin_cycle()
+    fan.drain(0)
+    assert [item["target"] for item in ops.sent] == ["team-a"]
+    fan.drain(10)
+    assert len(ops.sent) == 1
+
+
+def test_timeout_backoff_does_not_stall_the_other_target(tmp_path: Path) -> None:
+    store = MemoryStore((Subscription("team-a", "*"), Subscription("team-b", "*")))
+    calls: list[int] = []
+
+    def hang(_payload_in: Payload) -> Delivery:
+        calls.append(1)
+        return Delivery.TIMEOUT
+
+    other = Sink()
+    fan = Fanout(
+        _config(tmp_path, _target("team-a"), _target("team-b")),
+        {"team-a": hang, "team-b": other},
+        store,
+    )
+    fan._outboxes["team-a"].jitter = lambda _delay: 0.0
+    fan._outboxes["team-b"].jitter = lambda _delay: 0.0
+    fan.begin_cycle()
+    for index in range(4):
+        payload = _payload()
+        payload["event_id"] = f"{index:016x}"
+        fan.route(payload, 0)
+    fan.drain(0)
+    assert len(calls) == 1 and len(other.sent) == 4
+    second = _payload()
+    second["event_id"] = "00000000000000aa"
+    fan.route(second, 1)
+    fan.drain(1)
+    assert len(calls) == 1
+    assert other.sent[-1]["event_id"] == "00000000000000aa"
+    fan.drain(2)
+    assert len(calls) == 2
+    fan.drain(11)
+    assert len(calls) == 2
+    fan.drain(12)
+    assert len(calls) == 3
+    fan.drain(71)
+    assert len(calls) == 3
+    fan.drain(72)
+    assert len(calls) == 4
+
+
+def test_config_reload_resumes_only_the_changed_target(tmp_path: Path) -> None:
+    subs = tmp_path / "subscriptions.toml"
+    subs.write_text(
+        '[[subscriptions]]\ntarget = "team-a"\nrepo = "*"\n'
+        '[[subscriptions]]\ntarget = "team-b"\nrepo = "*"\n'
+    )
+    config_path = tmp_path / "config.toml"
+    body = "\n".join([
+        f'state_dir = "{tmp_path}"',
+        f'subscriptions_path = "{subs}"',
+        "[[targets]]",
+        'name = "team-a"',
+        'url = "https://hooks.example.com/team-a"',
+        'credential = "team-a"',
+        "[[targets]]",
+        'name = "team-b"',
+        'url = "https://hooks.example.com/team-b"',
+        'credential = "team-b"',
+        "",
+    ])
+    config_path.write_text(body)
+    holders: dict[str, Sink] = {"team-a": Sink(Delivery.STOP), "team-b": Sink()}
+
+    def factory(fresh: Config) -> dict[str, Deliver | None]:
+        return {target.name: holders[target.name] for target in fresh.targets}
+
+    cfg = load_config(config_path, {})
+    rows = [poll(row("a", "working"))] + [poll(row("a", "done", updated_at=2))] * 4
+    daemon = Daemon(
+        cfg,
+        poll=Script(*rows),
+        deliver=None,
+        target_delivers=factory(cfg),
+        config_path=config_path,
+        env={},
+        deliver_factory=factory,
+        clock=Clock(),
+    )
+    run_all(daemon, 3)
+    assert len(holders["team-a"].sent) == 1
+    assert len(holders["team-b"].sent) == 1
+    subs.write_text(subs.read_text() + "# reload\n")
+    daemon.tick()
+    assert len(holders["team-a"].sent) == 1
+    live = Sink()
+    holders["team-a"] = live
+    config_path.write_text(body.replace("team-a\"\ncredential", "team-a-2\"\ncredential", 1))
+    daemon.tick()
+    assert [item["event_kind"] for item in live.sent] == ["finished"]
+    assert len(holders["team-b"].sent) == 1

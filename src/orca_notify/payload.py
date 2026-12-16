@@ -118,7 +118,11 @@ def build_burst_payload(
 
 
 def build_stop_notice(*, host: str, schema: str, now: float, target: str) -> Payload:
-    """One ops notice. `target` is the stopped target's name; subscriber events omit it."""
+    """One ops notice. Not a subscriber event: the 13 keys, plus `target`.
+
+    `event_kind` is `target_stopped`. Per-agent fields are null. Subscriber deliveries omit
+    `target` so every target still gets identical bytes.
+    """
     safe_host = sanitize(host)
     safe_target = sanitize(target)
     payload: Payload = {key: None for key in ALLOWED_KEYS}

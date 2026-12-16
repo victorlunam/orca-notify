@@ -37,6 +37,16 @@ def test_example_file_round_trips() -> None:
         assert "target" in row
 
 
+def test_match_is_case_insensitive() -> None:
+    entries = (
+        Subscription("team-a", "My-App", "Fix-*"),
+        Subscription("team-b", None, "Notes/*"),
+    )
+    assert matching_targets(entries, "my-app", "fix-login") == ("team-a",)
+    assert matching_targets(entries, "MY-APP", "FIX-login") == ("team-a",)
+    assert matching_targets(entries, None, "notes/Pad") == ("team-b",)
+
+
 def test_match_repo_workspace_and_folder() -> None:
     entries = (
         Subscription("team-a", "my-app", "fix-*"),
@@ -113,10 +123,35 @@ def test_target_without_subscriptions_warns(
 ) -> None:
     path = tmp_path / "subscriptions.toml"
     path.write_text('[[subscriptions]]\ntarget = "team-a"\nrepo = "*"\n')
-    store = FileSubscriptionStore(path, frozenset({"team-a", "ops"}))
+    store = FileSubscriptionStore(
+        path, frozenset({"team-a", "team-b", "ops"}), quiet=frozenset({"ops"})
+    )
     caplog.set_level(logging.WARNING)
     assert store.load() is True
-    assert "target_without_subscriptions name=ops" in caplog.text
+    assert "target_without_subscriptions name=team-b" in caplog.text
+    assert "name=ops" not in caplog.text
+
+
+def test_empty_comment_only_and_truncated_keep_last_good(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "subscriptions.toml"
+    good = '[[subscriptions]]\ntarget = "team-a"\nrepo = "my-app"\n'
+    path.write_text(good)
+    store = FileSubscriptionStore(path, TARGETS)
+    assert store.load() is True
+    kept = (Subscription("team-a", "my-app"),)
+    caplog.set_level(logging.ERROR)
+    for text in ("", "# comment only\n", "[[subscriptions]\n"):
+        caplog.clear()
+        _rewrite_keeping_mtime(path, text)
+        assert store.load() is False
+        assert store.list() == kept
+        assert "subscriptions_rejected" in caplog.text
+        assert "keep_last_good" in caplog.text
+    _rewrite_keeping_mtime(path, "subscriptions = []\n")
+    assert store.load() is True
+    assert store.list() == ()
 
 
 def test_folder_workspace_is_accepted() -> None:

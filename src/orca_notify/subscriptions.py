@@ -50,7 +50,13 @@ class Subscription:
 
 
 class SubscriptionStore(Protocol):
-    """What the fan-out engine needs. TOML and the state dir stay behind this."""
+    """What the fan-out engine needs. TOML and the state dir stay behind this.
+
+    A future writer must persist this same schema (`target`, `repo`, `workspace`;
+    `encode_document` produces it) with an atomic replace: write a temporary file in the
+    destination directory, then rename it over the live file. A partial write is read as a
+    truncated file, rejected, and the previous snapshot is kept.
+    """
 
     def load(self) -> bool:
         """Install a new snapshot when the backing store changed and is valid.
@@ -136,7 +142,9 @@ def validate_document(
         raise SubscriptionError("bad_shape")
     if set(document) - {"subscriptions"}:
         raise SubscriptionError("unknown_key")
-    rows = document.get("subscriptions", [])
+    if "subscriptions" not in document:
+        raise SubscriptionError("missing_subscriptions")
+    rows = document["subscriptions"]
     if not isinstance(rows, list):
         raise SubscriptionError("bad_shape")
     if len(rows) > _MAX_ENTRIES:
@@ -177,7 +185,10 @@ def validate_file(path: Path, targets: frozenset[str]) -> tuple[Subscription, ..
 def matching_targets(
     entries: Sequence[Subscription], repo: str | None, workspace: str | None
 ) -> tuple[str, ...]:
-    """Targets whose subscription matches this event, in file order, once each."""
+    """Targets whose subscription matches this event, in file order, once each.
+
+    Repo equality and workspace globs are case-insensitive (`str.casefold`).
+    """
     compiled: dict[str, re.Pattern[str]] = {}
     matched: list[str] = []
     for entry in entries:
@@ -196,26 +207,32 @@ def _glob(pattern: str, compiled: dict[str, re.Pattern[str]]) -> re.Pattern[str]
     return cached
 
 
+def _fold(value: str) -> str:
+    return value.casefold()
+
+
 def _matches(
     entry: Subscription,
     repo: str | None,
     workspace: str | None,
     compiled: dict[str, re.Pattern[str]],
 ) -> bool:
+    repo_folded = None if repo is None else _fold(repo)
+    workspace_folded = None if workspace is None else _fold(workspace)
     if entry.repo is None:
-        if repo is not None or entry.workspace is None or workspace is None:
+        if repo_folded is not None or entry.workspace is None or workspace_folded is None:
             return False
-        return _glob(entry.workspace, compiled).match(workspace) is not None
+        return _glob(_fold(entry.workspace), compiled).match(workspace_folded) is not None
     if entry.repo == "*":
-        if repo is None:
+        if repo_folded is None:
             return False
-    elif entry.repo != repo:
+    elif _fold(entry.repo) != repo_folded:
         return False
     if entry.workspace is None:
         return True
-    if workspace is None:
+    if workspace_folded is None:
         return False
-    return _glob(entry.workspace, compiled).match(workspace) is not None
+    return _glob(_fold(entry.workspace), compiled).match(workspace_folded) is not None
 
 
 class FileSubscriptionStore:
@@ -225,9 +242,12 @@ class FileSubscriptionStore:
     the same timestamp tick, which is normal on filesystems with coarse granularity.
     """
 
-    def __init__(self, path: Path, targets: frozenset[str]) -> None:
+    def __init__(
+        self, path: Path, targets: frozenset[str], *, quiet: frozenset[str] = frozenset()
+    ) -> None:
         self.path = path
         self._targets = targets
+        self.quiet = quiet
         self._entries: tuple[Subscription, ...] = ()
         self._digest: str | None = None
         self._missing_logged = False
@@ -264,7 +284,7 @@ class FileSubscriptionStore:
         self._missing_logged = False
         self._unreadable_logged = False
         covered = {entry.target for entry in entries}
-        for name in sorted(self._targets - covered):
+        for name in sorted(self._targets - covered - self.quiet):
             log.warning("target_without_subscriptions name=%s", name)
         return True
 

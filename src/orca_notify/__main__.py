@@ -15,6 +15,7 @@ from types import FrameType
 from orca_notify import __version__
 from orca_notify.config import (
     CREDENTIAL_NAME,
+    DEFAULT_CONFIG_PATH,
     Config,
     ConfigError,
     CredentialError,
@@ -181,11 +182,21 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
     if config.targets:
+        config_path = args.config
+        if config_path is None and DEFAULT_CONFIG_PATH.is_file():
+            config_path = DEFAULT_CONFIG_PATH
+
+        def _targets_for(fresh: Config) -> dict[str, Deliver | None]:
+            return _build_target_delivers(fresh, args.dry_run, source)
+
         daemon = Daemon(
             config,
             poll=lambda: run_list_command(config.list_cmd),
             deliver=None,
-            target_delivers=_build_target_delivers(config, args.dry_run, source),
+            target_delivers=_targets_for(config),
+            config_path=config_path,
+            env=env,
+            deliver_factory=_targets_for,
         )
     else:
         daemon = Daemon(

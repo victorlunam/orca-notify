@@ -12,8 +12,11 @@ single webhook: same payloads, state file, rate cap, and credential id `webhook`
 - Each target has its own 30/hour cap, outbox, and dedup state under `state_dir/targets/<name>/`.
   A global ceiling (default 200/hour) collapses overflow into a per-target burst that lists the
   repos. Unmatched events are dropped with one journal line and a daily count by repo.
-- HTTP 401/403/404 stops only that target, until the subscriptions file reloads or the service
-  restarts. One stop notice goes to `ops_target` when that target is set.
+- HTTP 401/403/404 stops only that target. A subscriptions reload does not resume it; a changed
+  `url` or `credential`, or adding the target again, does. The ops notice is sent once the POST
+  succeeds. A missing credential sends that notice too. Repo and workspace matching is
+  case-insensitive. An empty or comment-only subscriptions file is rejected. After a timeout a
+  target is skipped for a growing interval (capped at 60s) so it does not stall the others.
 - One root `0600` credential file per target via systemd `LoadCredential`. `SecretSource`
   resolves the id; `secrets_dir` can point that at a directory a later writer owns. No secrets
   in TOML, argv, or logs.

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
-from orca_notify.config import Config
+from orca_notify.config import Config, ConfigError, load_config
 from orca_notify.fanout import Fanout
 from orca_notify.outbox import (
     HEARTBEAT_SECONDS,
@@ -39,6 +40,9 @@ class Daemon:
         clock: Callable[[], float] = time.time,
         target_delivers: Mapping[str, Deliver | None] | None = None,
         subscription_store: SubscriptionStore | None = None,
+        config_path: Path | None = None,
+        env: Mapping[str, str] | None = None,
+        deliver_factory: Callable[[Config], Mapping[str, Deliver | None]] | None = None,
     ) -> None:
         self._config = config
         self._poll = poll
@@ -49,12 +53,25 @@ class Daemon:
         self._last_saved: str | None = None
         self._last_write_at = 0.0
         self._fanout: Fanout | None = None
+        self._config_path = config_path
+        self._env = dict(env or {})
+        self._deliver_factory = deliver_factory
+        self._config_digest: str | None = None
+        self._subscriptions: SubscriptionStore | None = None
         now = clock()
         if config.targets:
+            quiet = frozenset({config.ops_target}) if config.ops_target else frozenset()
             store = subscription_store or FileSubscriptionStore(
                 config.subscriptions_path,
                 frozenset(target.name for target in config.targets),
+                quiet=quiet,
             )
+            self._subscriptions = store
+            if config_path is not None:
+                try:
+                    self._config_digest = hashlib.sha256(config_path.read_bytes()).hexdigest()
+                except OSError:
+                    self._config_digest = None
             self._fanout = Fanout(config, target_delivers or {}, store)
             restored = self._fanout.restore(now)
             self.outbox = None
@@ -118,6 +135,7 @@ class Daemon:
                 log.error("source_unavailable failed_polls=%d", self._failed_polls)
                 self.save(now)
                 return EXIT_SOURCE_UNAVAILABLE
+        self._reload_targets()
         fanout.begin_cycle()
         for event in self.detector.observe(result, int(now * 1000)):
             payload = build_event_payload(
@@ -127,6 +145,35 @@ class Daemon:
         fanout.drain(now)
         self.save(now)
         return None
+
+    def _reload_targets(self) -> None:
+        path = self._config_path
+        fanout = self._fanout
+        factory = self._deliver_factory
+        if path is None or fanout is None or factory is None:
+            return
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            log.error("config_reload_unreadable errno=%s", exc.errno)
+            return
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest == self._config_digest:
+            return
+        try:
+            fresh = load_config(path, self._env)
+        except ConfigError as exc:
+            log.error("config_reload_rejected reason=%s action=keep_targets", exc)
+            self._config_digest = digest
+            return
+        self._config_digest = digest
+        if not fresh.targets:
+            return
+        fanout.update_targets(fresh.targets, factory(fresh))
+        if isinstance(self._subscriptions, FileSubscriptionStore):
+            self._subscriptions.quiet = (
+                frozenset({fresh.ops_target}) if fresh.ops_target else frozenset()
+            )
 
     def save(self, now: float) -> None:
         if self._fanout is not None:

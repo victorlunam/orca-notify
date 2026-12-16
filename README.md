@@ -160,17 +160,21 @@ directory (for example under the state dir). The daemon resolves ids through a
 `/etc/orca-notify/subscriptions.toml` (mode `0644`, no secrets). See
 [`systemd/subscriptions.toml.example`](systemd/subscriptions.toml.example). The file is
 re-read when its bytes change. A broken file is rejected as a whole: the last valid
-snapshot stays in use and one error is logged. Entries use only these fields:
+snapshot stays in use and one error is logged. A file with no `subscriptions` key (empty, or
+comments only) is broken in that sense. `subscriptions = []` is the explicit way to clear every
+route. Write the file by creating a temporary file in the same directory and renaming it into
+place, so a crash cannot leave a truncated file as the live one. Entries use only these fields:
 
 | Field | Meaning |
 |---|---|
 | `target` | A name from `[[targets]]`. An unknown name rejects the file. |
-| `repo` | Exact repo name, or `*` for every event that has a repo. |
-| `workspace` | Optional glob. Narrows a repo match. |
+| `repo` | Repo name, or `*` for every event that has a repo. Compared with `casefold`. |
+| `workspace` | Optional glob. Narrows a repo match. Also case-insensitive. |
 
 A workspace glob without `repo` is rejected, except a folder workspace: omit `repo` and set
 `workspace` to a path or path glob (it contains `/`). That matches events whose `repo` is null.
-A target with no subscriptions logs a warning and receives nothing.
+A target with no subscriptions logs a warning and receives nothing. `ops_target` is allowed to
+have none: it only receives stop notices, and that is not a warning.
 
 Matching uses the sanitized `repo` and `workspace` from the payload. An event that matches no
 subscription is dropped: one journal line (`event_unrouted`, with the day's count for that
@@ -181,6 +185,8 @@ backing data changed), `list` (the current snapshot), and `validate` (check a do
 installing it). The built-in store reads the TOML file. A later writer can persist the same
 `target` / `repo` / `workspace` document — `encode_document` produces it — including as a file
 under the state dir pointed at by `subscriptions_path`, without changing the fan-out loop.
+That writer has to replace the file atomically (temporary file, then rename) and keep this schema.
+The store rejects a truncated or key-less file and keeps the previous snapshot.
 
 ### Limits
 
@@ -191,13 +197,24 @@ burst lists the collapsed repos in `repos`. There is no global burst. Subscriber
 the v0.2.0 keys and the same `event_id` on every target (receivers dedup on it). The target
 name is not added to those events.
 
+POSTs run one target after another, each with a 10s timeout. After a timeout that target is
+skipped for 2s, then 10s, then 60s (the cap). Later polls are not stuck behind it, and the other
+targets keep sending. The attempt that times out can still take the full 10s.
+
 ### Stop behavior
 
-HTTP 401, 403, or 404 (or a refused redirect) stops **only that target**. Nothing is retried
-until the subscriptions file is reloaded with a new valid snapshot, or the service restarts.
-The journal gets an error. If `ops_target` names a target, that target gets one stop notice
-(`event_kind` `target_stopped`, plus `target`). Other targets keep sending. A stopped ops
-target does not get a notice about itself.
+HTTP 401, 403, or 404 (or a refused redirect) stops **only that target**. A subscriptions reload
+does not resume it. It resumes when that target's `url` or `credential` changes, when the target
+is added again, or when the service restarts. The journal gets an error. If `ops_target` names a
+target, that target gets one stop notice. The notice is marked sent only after the POST succeeds
+(or the receiver rejects it). A timeout or a network error is tried again later. A missing
+credential logs an error and sends that same notice once it succeeds. Other targets keep sending.
+A stopped ops target does not get a notice about itself.
+
+The ops notice is not a subscriber event and is not held to the 13-key allowlist. It has those
+13 keys plus `target` (the affected target's name). `event_kind` is `target_stopped`. The
+per-agent fields (`agent`, `state`, `repo`, `workspace`, `paneKey`, `orcaSessionId`, `hostId`,
+`updatedAt`) are null.
 
 ### Shadow mode
 
@@ -213,9 +230,9 @@ with the same `event_id` and the same payload bytes. Receivers dedup on `event_i
    behavior on that one target.
 4. Install the key with `sudo ./scripts/install.sh --keep-config --target-key team-a:/path/to/keyfile`
    (the file holds the raw key or one `ORCA_NOTIFY_KEY=` line; the key is not a flag).
-5. Restart. Confirmed agent states in `state.json` are kept. The old single outbox is not
-   copied into a target; in-flight events are dropped once. New events use
-   `state_dir/targets/<name>/`.
+5. Restart during a quiet period. Confirmed agent states in `state.json` are kept. Events still
+   in the old single-webhook outbox are not copied into a target, so they are dropped at cutover.
+   New events use `state_dir/targets/<name>/`.
 
 ## Install
 

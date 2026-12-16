@@ -11,7 +11,7 @@ import logging
 from collections.abc import Mapping
 from pathlib import Path
 
-from orca_notify.config import Config
+from orca_notify.config import Config, Target
 from orca_notify.outbox import (
     DEDUP_TTL_SECONDS,
     HEARTBEAT_SECONDS,
@@ -30,6 +30,8 @@ log = logging.getLogger("orca_notify.fanout")
 
 _STATES = frozenset({"working", "blocked", "waiting", "done"})
 _SHARED_VERSION = 1
+# After a POST timeout, skip that target so the next polls are not stuck behind it.
+_TARGET_BACKOFF = (2.0, 10.0, 60.0)
 
 
 class Fanout:
@@ -45,6 +47,13 @@ class Fanout:
         self._budget = GlobalBudget(config.global_rate_limit)
         self._stopped: set[str] = set()
         self._notified: set[str] = set()
+        self._credential_gaps: set[str] = set()
+        self._pending_notices: set[str] = set()
+        self._notice_after: dict[str, float] = {}
+        self._notice_strikes: dict[str, int] = {}
+        self._skip_until: dict[str, float] = {}
+        self._timeout_strikes: dict[str, int] = {}
+        self._identity: dict[str, tuple[str, str]] = {}
         self._unrouted_day = ""
         self._unrouted: dict[str, int] = {}
         self._shared_fp: str | None = None
@@ -61,8 +70,10 @@ class Fanout:
                 budget=self._budget,
                 target_name=target.name,
             )
+            self._identity[target.name] = (target.url, target.credential)
             if self._delivers[target.name] is None:
                 log.error("target_disabled name=%s reason=no_credential", target.name)
+                self._credential_gaps.add(target.name)
 
     @property
     def sending_enabled(self) -> bool:
@@ -81,14 +92,53 @@ class Fanout:
         return confirmed
 
     def begin_cycle(self) -> None:
-        """Reload subscriptions. A new valid snapshot resumes stopped targets."""
-        if not self._store.load():
-            return
-        resumed = len(self._stopped)
-        self._stopped.clear()
-        self._notified.clear()
-        if resumed:
-            log.info("targets_resumed count=%d reason=subscriptions_reloaded", resumed)
+        """Reload subscriptions. A routing change does not resume a stopped target."""
+        self._store.load()
+
+    def update_targets(
+        self, targets: tuple[Target, ...], delivers: Mapping[str, Deliver | None]
+    ) -> tuple[str, ...]:
+        """Resume targets that are new or whose url or credential changed."""
+        resumed: list[str] = []
+        seen: set[str] = set()
+        for target in targets:
+            seen.add(target.name)
+            identity = (target.url, target.credential)
+            if target.name not in self._outboxes:
+                self._outboxes[target.name] = Outbox(
+                    host=self._config.host,
+                    schema=self._config.schema,
+                    track_repos=True,
+                    budget=self._budget,
+                    target_name=target.name,
+                )
+            changed = self._identity.get(target.name) != identity
+            self._identity[target.name] = identity
+            self._delivers[target.name] = delivers.get(target.name)
+            if self._delivers[target.name] is None:
+                if target.name not in self._credential_gaps:
+                    log.error("target_disabled name=%s reason=no_credential", target.name)
+                self._credential_gaps.add(target.name)
+            else:
+                self._credential_gaps.discard(target.name)
+            if not changed:
+                continue
+            self._stopped.discard(target.name)
+            self._notified.discard(target.name)
+            self._pending_notices.discard(target.name)
+            self._skip_until.pop(target.name, None)
+            self._timeout_strikes.pop(target.name, None)
+            self._notice_after.pop(target.name, None)
+            self._notice_strikes.pop(target.name, None)
+            resumed.append(target.name)
+            log.info("target_resumed name=%s reason=config", target.name)
+        for name in list(self._identity):
+            if name in seen:
+                continue
+            self._identity.pop(name, None)
+            self._delivers[name] = None
+            self._stopped.add(name)
+        return tuple(resumed)
 
     def route(self, payload: Payload, now: float) -> None:
         repo = payload.get("repo")
@@ -108,10 +158,15 @@ class Fanout:
                 log.info("event_routed target=%s event_id=%s", name, event_id)
 
     def drain(self, now: float) -> None:
+        self._flush_notices(now)
         for name in sorted(self._outboxes):
+            if self._skip_until.get(name, 0.0) > now:
+                continue
             deliver: Deliver | None = None
             if name not in self._stopped:
-                deliver = self._delivers.get(name)
+                raw = self._delivers.get(name)
+                if raw is not None:
+                    deliver = self._watch_timeout(name, raw, now)
             if self._outboxes[name].drain(deliver, now):
                 continue
             self._stop(name, now)
@@ -143,14 +198,35 @@ class Fanout:
         log.error("target_stopped name=%s action=no_retry", name)
         self._notify(name, now)
 
+    def _flush_notices(self, now: float) -> None:
+        for name in list(self._credential_gaps | self._pending_notices):
+            self._notify(name, now)
+
+    def _watch_timeout(self, name: str, deliver: Deliver, now: float) -> Deliver:
+        def wrapped(payload: Payload) -> Delivery:
+            result = deliver(payload)
+            if result is Delivery.TIMEOUT:
+                strike = self._timeout_strikes.get(name, 0)
+                delay = _TARGET_BACKOFF[min(strike, len(_TARGET_BACKOFF) - 1)]
+                self._timeout_strikes[name] = strike + 1
+                self._skip_until[name] = now + delay
+                log.warning("target_backoff name=%s seconds=%s", name, delay)
+            elif result is Delivery.DELIVERED:
+                self._timeout_strikes.pop(name, None)
+                self._skip_until.pop(name, None)
+            return result
+
+        return wrapped
+
     def _notify(self, name: str, now: float) -> None:
         ops = self._config.ops_target
         if ops is None or ops == name or ops in self._stopped or name in self._notified:
             return
+        if self._notice_after.get(name, 0.0) > now:
+            return
         deliver = self._delivers.get(ops)
         if deliver is None:
             return
-        self._notified.add(name)
         notice = build_stop_notice(
             host=self._config.host,
             schema=self._config.schema,
@@ -159,9 +235,22 @@ class Fanout:
         )
         result = deliver(notice)
         log.info("stop_notice target=%s ops=%s result=%s", name, ops, result.value)
+        if result is Delivery.DELIVERED or result is Delivery.REJECTED:
+            self._notified.add(name)
+            self._pending_notices.discard(name)
+            self._credential_gaps.discard(name)
+            self._notice_after.pop(name, None)
+            self._notice_strikes.pop(name, None)
+            return
         if result is Delivery.STOP:
             self._stopped.add(ops)
             log.error("target_stopped name=%s action=no_retry", ops)
+            return
+        self._pending_notices.add(name)
+        strike = self._notice_strikes.get(name, 0)
+        delay = _TARGET_BACKOFF[min(strike, len(_TARGET_BACKOFF) - 1)]
+        self._notice_strikes[name] = strike + 1
+        self._notice_after[name] = now + delay
 
     def _note_unrouted(self, payload: Payload, now: float) -> None:
         day = observed_at(now)[:10]
