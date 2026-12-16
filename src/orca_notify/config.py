@@ -196,6 +196,25 @@ def read_toml(path: Path) -> dict[str, object]:
         raise ConfigError("config file not found") from exc
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"config file is not valid TOML: {exc}") from exc
+    return _check_mapping(data)
+
+
+def config_from_bytes(data: bytes, env: Mapping[str, str]) -> Config:
+    """Parse one already-read config document. Does not touch the filesystem."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ConfigError("config file is not valid TOML") from exc
+    try:
+        parsed: object = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"config file is not valid TOML: {exc}") from exc
+    return _config_from_data(_check_mapping(parsed), env)
+
+
+def _check_mapping(data: object) -> dict[str, object]:
+    if not isinstance(data, dict):
+        raise ConfigError("config file is not valid TOML")
     unknown = sorted(set(data) - _ALLOWED_TOML_KEYS)
     if unknown:
         raise ConfigError(f"unknown config keys: {', '.join(unknown)}")
@@ -209,7 +228,10 @@ def load_config(path: Path | None, env: Mapping[str, str]) -> Config:
         data = read_toml(path)
     elif DEFAULT_CONFIG_PATH.is_file():
         data = read_toml(DEFAULT_CONFIG_PATH)
+    return _config_from_data(data, env)
 
+
+def _config_from_data(data: Mapping[str, object], env: Mapping[str, str]) -> Config:
     url_raw: object = env.get("ORCA_WEBHOOK_URL") or data.get("webhook_url")
     webhook_url = None if url_raw is None else validate_webhook_url(url_raw)
     targets = _parse_targets(data["targets"]) if "targets" in data else ()

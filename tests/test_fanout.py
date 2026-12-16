@@ -15,7 +15,7 @@ from orca_notify.daemon import Daemon
 from orca_notify.fanout import Fanout
 from orca_notify.outbox import RATE_LIMIT, Deliver, Delivery, GlobalBudget, Outbox
 from orca_notify.payload import ALLOWED_KEYS, Payload
-from orca_notify.subscriptions import Subscription
+from orca_notify.subscriptions import FileSubscriptionStore, Subscription
 from tests.helpers import poll, row
 from tests.test_daemon import Clock, Script, Sink, run_all
 
@@ -46,6 +46,9 @@ class MemoryStore:
     def replace(self, entries: tuple[Subscription, ...]) -> None:
         self._entries = entries
         self._fresh = True
+
+    def set_targets(self, targets: frozenset[str]) -> bool:
+        return False
 
 
 def _config(
@@ -464,3 +467,293 @@ def test_config_reload_resumes_only_the_changed_target(tmp_path: Path) -> None:
     daemon.tick()
     assert [item["event_kind"] for item in live.sent] == ["finished"]
     assert len(holders["team-b"].sent) == 1
+
+
+def _fanout_config(tmp_path: Path, subs: Path, *blocks: str) -> str:
+    lines = [
+        f'state_dir = "{tmp_path}"',
+        f'subscriptions_path = "{subs}"',
+        *blocks,
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _target_block(name: str, url: str | None = None) -> str:
+    target_url = url or f"https://hooks.example.com/{name}"
+    return "\n".join([
+        "[[targets]]",
+        f'name = "{name}"',
+        f'url = "{target_url}"',
+        f'credential = "{name}"',
+    ])
+
+
+def test_new_target_is_known_to_subscriptions_before_the_next_file(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    subs = tmp_path / "subscriptions.toml"
+    subs.write_text('[[subscriptions]]\ntarget = "team-a"\nrepo = "*"\n')
+    config_path = tmp_path / "config.toml"
+    body = _fanout_config(tmp_path, subs, _target_block("team-a"))
+    config_path.write_text(body)
+    holders: dict[str, Sink] = {"team-a": Sink(), "team-c": Sink()}
+
+    def factory(fresh: Config) -> dict[str, Deliver | None]:
+        return {target.name: holders[target.name] for target in fresh.targets}
+
+    cfg = load_config(config_path, {})
+    rows = [poll(row("a", "working"), row("b", "working"))]
+    rows += [poll(row("a", "done", updated_at=2), row("b", "working"))] * 2
+    rows += [poll(row("a", "done", updated_at=2), row("b", "done", updated_at=3))] * 2
+    daemon = Daemon(
+        cfg,
+        poll=Script(*rows),
+        deliver=None,
+        target_delivers=factory(cfg),
+        config_path=config_path,
+        env={},
+        deliver_factory=factory,
+        clock=Clock(),
+    )
+    caplog.set_level(logging.INFO)
+    run_all(daemon, 3)
+    assert len(holders["team-a"].sent) == 1
+    config_path.write_text(body + _target_block("team-c") + "\n")
+    subs.write_text(subs.read_text() + '[[subscriptions]]\ntarget = "team-c"\nrepo = "*"\n')
+    caplog.clear()
+    daemon.tick()
+    assert "target_resumed name=team-c" in caplog.text
+    assert "unknown_target name=team-c" not in caplog.text
+    daemon.tick()
+    assert [item["event_kind"] for item in holders["team-c"].sent] == ["finished"]
+    assert "unknown_target name=team-c" not in caplog.text
+
+
+def test_removing_a_subscribed_target_keeps_the_last_good_file(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    subs = tmp_path / "subscriptions.toml"
+    subs.write_text(
+        '[[subscriptions]]\ntarget = "team-a"\nrepo = "*"\n'
+        '[[subscriptions]]\ntarget = "team-b"\nrepo = "*"\n'
+    )
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        _fanout_config(tmp_path, subs, _target_block("team-a"), _target_block("team-b"))
+    )
+    holders: dict[str, Sink] = {"team-a": Sink(), "team-b": Sink()}
+
+    def factory(fresh: Config) -> dict[str, Deliver | None]:
+        return {target.name: holders[target.name] for target in fresh.targets}
+
+    cfg = load_config(config_path, {})
+    daemon = Daemon(
+        cfg,
+        poll=Script(poll(row("a", "working")), poll(row("a", "working"))),
+        deliver=None,
+        target_delivers=factory(cfg),
+        config_path=config_path,
+        env={},
+        deliver_factory=factory,
+        clock=Clock(),
+    )
+    daemon.tick()
+    assert daemon._subscriptions is not None
+    assert {item.target for item in daemon._subscriptions.list()} == {"team-a", "team-b"}
+    caplog.set_level(logging.ERROR)
+    config_path.write_text(_fanout_config(tmp_path, subs, _target_block("team-a")))
+    daemon.tick()
+    assert "subscriptions_rejected" in caplog.text
+    assert "unknown_target name=team-b" in caplog.text
+    assert "keep_last_good" in caplog.text
+    assert daemon._subscriptions is not None
+    assert {item.target for item in daemon._subscriptions.list()} == {"team-a", "team-b"}
+
+
+def test_ops_target_and_global_rate_limit_apply_live(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    subs = tmp_path / "subscriptions.toml"
+    subs.write_text('[[subscriptions]]\ntarget = "team-a"\nrepo = "*"\n')
+    config_path = tmp_path / "config.toml"
+    body = _fanout_config(tmp_path, subs, "global_rate_limit = 200", _target_block("team-a"))
+    config_path.write_text(body)
+    holders: dict[str, Sink] = {"team-a": Sink(Delivery.STOP), "ops": Sink(), "ops2": Sink()}
+
+    def factory(fresh: Config) -> dict[str, Deliver | None]:
+        return {target.name: holders[target.name] for target in fresh.targets}
+
+    cfg = load_config(config_path, {})
+    rows = [poll(row("a", "working"))] + [poll(row("a", "done", updated_at=2))] * 2
+    rows += [poll(row("a", "done", updated_at=2), row("b", "working"))]
+    rows += [poll(row("a", "done", updated_at=2), row("b", "done", updated_at=4))] * 2
+    daemon = Daemon(
+        cfg,
+        poll=Script(*rows),
+        deliver=None,
+        target_delivers=factory(cfg),
+        config_path=config_path,
+        env={},
+        deliver_factory=factory,
+        clock=Clock(),
+    )
+    run_all(daemon, 3)
+    assert len(holders["team-a"].sent) == 1
+    assert holders["ops"].sent == []
+    assert daemon._fanout is not None
+    config_path.write_text(
+        _fanout_config(
+            tmp_path,
+            subs,
+            'ops_target = "ops"',
+            "global_rate_limit = 1",
+            _target_block("team-a"),
+            _target_block("ops"),
+        )
+    )
+    daemon.tick()
+    assert daemon._config.ops_target == "ops"
+    assert daemon._config.global_rate_limit == 1
+    assert daemon._fanout._budget.limit == 1
+    assert [item["target"] for item in holders["ops"].sent] == ["team-a"]
+    daemon.tick()
+    assert len(holders["ops"].sent) == 1
+    config_path.write_text(
+        _fanout_config(
+            tmp_path,
+            subs,
+            'ops_target = "ops2"',
+            "global_rate_limit = 1",
+            _target_block("team-a"),
+            _target_block("ops"),
+            _target_block("ops2"),
+        )
+    )
+    before = len(holders["ops"].sent)
+    daemon.tick()
+    assert [item["target"] for item in holders["ops2"].sent] == ["team-a"]
+    assert len(holders["ops"].sent) == before
+
+
+def test_global_rate_limit_applies_live(tmp_path: Path) -> None:
+    subs = tmp_path / "subscriptions.toml"
+    subs.write_text('[[subscriptions]]\ntarget = "team-a"\nrepo = "*"\n')
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        _fanout_config(tmp_path, subs, "global_rate_limit = 200", _target_block("team-a"))
+    )
+    sink = Sink()
+    holders = {"team-a": sink}
+
+    def factory(fresh: Config) -> dict[str, Deliver | None]:
+        return {target.name: holders[target.name] for target in fresh.targets}
+
+    cfg = load_config(config_path, {})
+    rows = [poll(row("a", "working"))]
+    rows += [poll(row("a", "done", updated_at=2))] * 2
+    rows += [poll(row("a", "done", updated_at=2), row("b", "working"))]
+    rows += [poll(row("a", "done", updated_at=2), row("b", "done", updated_at=4))] * 2
+    daemon = Daemon(
+        cfg,
+        poll=Script(*rows),
+        deliver=None,
+        target_delivers=factory(cfg),
+        config_path=config_path,
+        env={},
+        deliver_factory=factory,
+        clock=Clock(),
+    )
+    run_all(daemon, 3)
+    assert [item["event_kind"] for item in sink.sent] == ["finished"]
+    config_path.write_text(
+        _fanout_config(tmp_path, subs, "global_rate_limit = 1", _target_block("team-a"))
+    )
+    daemon.tick()
+    assert daemon._fanout is not None
+    assert daemon._fanout._budget.limit == 1
+    daemon.tick()
+    daemon.tick()
+    assert [item["event_kind"] for item in sink.sent] == ["finished", "burst"]
+
+
+def test_unsafe_config_fields_log_restart_required(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    subs = tmp_path / "subscriptions.toml"
+    other = tmp_path / "other.toml"
+    subs.write_text('[[subscriptions]]\ntarget = "team-a"\nrepo = "my-app"\n')
+    other.write_text('[[subscriptions]]\ntarget = "team-a"\nrepo = "other-app"\n')
+    config_path = tmp_path / "config.toml"
+    body = _fanout_config(tmp_path, subs, 'host = "build-vm-1"', _target_block("team-a"))
+    config_path.write_text(body)
+    holders = {"team-a": Sink()}
+
+    def factory(fresh: Config) -> dict[str, Deliver | None]:
+        return {target.name: holders[target.name] for target in fresh.targets}
+
+    cfg = load_config(config_path, {})
+    daemon = Daemon(
+        cfg,
+        poll=Script(poll(row("a", "working")), poll(row("a", "working"))),
+        deliver=None,
+        target_delivers=factory(cfg),
+        config_path=config_path,
+        env={},
+        deliver_factory=factory,
+        clock=Clock(),
+    )
+    assert isinstance(daemon._subscriptions, FileSubscriptionStore)
+    original = daemon._subscriptions.path
+    caplog.set_level(logging.ERROR)
+    config_path.write_text(
+        _fanout_config(
+            tmp_path,
+            other,
+            'host = "other-host"',
+            _target_block("team-a"),
+        )
+    )
+    daemon.tick()
+    assert "restart_required field=host" in caplog.text
+    assert "restart_required field=subscriptions_path" in caplog.text
+    assert daemon._config.host == "build-vm-1"
+    assert daemon._subscriptions.path == original
+    assert daemon._subscriptions.list() == (Subscription("team-a", "my-app"),)
+
+
+def test_config_reload_hashes_and_parses_one_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subs = tmp_path / "subscriptions.toml"
+    subs.write_text('[[subscriptions]]\ntarget = "team-a"\nrepo = "*"\n')
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(_fanout_config(tmp_path, subs, _target_block("team-a")))
+    reads = {"n": 0}
+    real = Path.read_bytes
+
+    def wrapped(self: Path) -> bytes:
+        if self.name == "config.toml":
+            reads["n"] += 1
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", wrapped)
+    holders = {"team-a": Sink()}
+
+    def factory(fresh: Config) -> dict[str, Deliver | None]:
+        return {target.name: holders[target.name] for target in fresh.targets}
+
+    cfg = load_config(config_path, {})
+    daemon = Daemon(
+        cfg,
+        poll=Script(poll()),
+        deliver=None,
+        target_delivers=factory(cfg),
+        config_path=config_path,
+        env={},
+        deliver_factory=factory,
+        clock=Clock(),
+    )
+    assert reads["n"] == 1
+    config_path.write_text(config_path.read_text() + "# touch\n")
+    daemon.tick()
+    assert reads["n"] == 2

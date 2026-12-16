@@ -17,6 +17,9 @@ single webhook: same payloads, state file, rate cap, and credential id `webhook`
   succeeds. A missing credential sends that notice too. Repo and workspace matching is
   case-insensitive. An empty or comment-only subscriptions file is rejected. After a timeout a
   target is skipped for a growing interval (capped at 60s) so it does not stall the others.
+  A config reload updates the known targets, `ops_target`, and `global_rate_limit`. Other fields
+  log `restart_required` and keep the running value. A new or changed ops target is told about
+  targets that are already stopped.
 - One root `0600` credential file per target via systemd `LoadCredential`. `SecretSource`
   resolves the id; `secrets_dir` can point that at a directory a later writer owns. No secrets
   in TOML, argv, or logs.

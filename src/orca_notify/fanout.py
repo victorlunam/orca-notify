@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
 from orca_notify.config import Config, Target
@@ -47,6 +48,7 @@ class Fanout:
         self._budget = GlobalBudget(config.global_rate_limit)
         self._stopped: set[str] = set()
         self._notified: set[str] = set()
+        self._reported_to: set[tuple[str, str]] = set()
         self._credential_gaps: set[str] = set()
         self._pending_notices: set[str] = set()
         self._notice_after: dict[str, float] = {}
@@ -139,6 +141,38 @@ class Fanout:
             self._delivers[name] = None
             self._stopped.add(name)
         return tuple(resumed)
+
+    def apply_live(
+        self,
+        config: Config,
+        delivers: Mapping[str, Deliver | None],
+        now: float,
+    ) -> tuple[str, ...]:
+        """Apply targets, ops_target, and the global rate limit. Other fields stay as they were."""
+        previous_ops = self._config.ops_target
+        self._budget.limit = config.global_rate_limit
+        resumed = self.update_targets(config.targets, delivers)
+        self._config = replace(
+            self._config,
+            targets=config.targets,
+            ops_target=config.ops_target,
+            global_rate_limit=config.global_rate_limit,
+        )
+        if config.ops_target and config.ops_target != previous_ops:
+            self._announce_stops(now)
+        return resumed
+
+    def _announce_stops(self, now: float) -> None:
+        ops = self._config.ops_target
+        if not ops:
+            return
+        for name in sorted(self._stopped):
+            if name not in self._identity or (ops, name) in self._reported_to:
+                continue
+            self._notified.discard(name)
+            self._notice_after.pop(name, None)
+            self._notice_strikes.pop(name, None)
+            self._notify(name, now)
 
     def route(self, payload: Payload, now: float) -> None:
         repo = payload.get("repo")
@@ -237,6 +271,8 @@ class Fanout:
         log.info("stop_notice target=%s ops=%s result=%s", name, ops, result.value)
         if result is Delivery.DELIVERED or result is Delivery.REJECTED:
             self._notified.add(name)
+            if ops is not None:
+                self._reported_to.add((ops, name))
             self._pending_notices.discard(name)
             self._credential_gaps.discard(name)
             self._notice_after.pop(name, None)

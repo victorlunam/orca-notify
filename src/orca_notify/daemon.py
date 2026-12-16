@@ -7,9 +7,10 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from pathlib import Path
 
-from orca_notify.config import Config, ConfigError, load_config
+from orca_notify.config import Config, ConfigError, config_from_bytes
 from orca_notify.fanout import Fanout
 from orca_notify.outbox import (
     HEARTBEAT_SECONDS,
@@ -135,7 +136,7 @@ class Daemon:
                 log.error("source_unavailable failed_polls=%d", self._failed_polls)
                 self.save(now)
                 return EXIT_SOURCE_UNAVAILABLE
-        self._reload_targets()
+        self._reload_targets(now)
         fanout.begin_cycle()
         for event in self.detector.observe(result, int(now * 1000)):
             payload = build_event_payload(
@@ -146,7 +147,7 @@ class Daemon:
         self.save(now)
         return None
 
-    def _reload_targets(self) -> None:
+    def _reload_targets(self, now: float) -> None:
         path = self._config_path
         fanout = self._fanout
         factory = self._deliver_factory
@@ -161,19 +162,57 @@ class Daemon:
         if digest == self._config_digest:
             return
         try:
-            fresh = load_config(path, self._env)
+            fresh = config_from_bytes(raw, self._env)
         except ConfigError as exc:
             log.error("config_reload_rejected reason=%s action=keep_targets", exc)
             self._config_digest = digest
             return
         self._config_digest = digest
         if not fresh.targets:
+            log.error("restart_required field=targets")
             return
-        fanout.update_targets(fresh.targets, factory(fresh))
-        if isinstance(self._subscriptions, FileSubscriptionStore):
-            self._subscriptions.quiet = (
+        self._log_restart_required(fresh)
+        merged = replace(
+            self._config,
+            targets=fresh.targets,
+            ops_target=fresh.ops_target,
+            global_rate_limit=fresh.global_rate_limit,
+        )
+        fanout.apply_live(merged, factory(fresh), now)
+        self._config = merged
+        names = frozenset(target.name for target in fresh.targets)
+        subscriptions = self._subscriptions
+        if isinstance(subscriptions, FileSubscriptionStore):
+            subscriptions.quiet = (
                 frozenset({fresh.ops_target}) if fresh.ops_target else frozenset()
             )
+        if subscriptions is not None:
+            subscriptions.set_targets(names)
+
+    def _log_restart_required(self, fresh: Config) -> None:
+        current = self._config
+        checks: tuple[tuple[str, object, object], ...] = (
+            ("webhook_url", current.webhook_url, fresh.webhook_url),
+            ("list_cmd", current.list_cmd, fresh.list_cmd),
+            ("host", current.host, fresh.host),
+            (
+                "poll_interval_seconds",
+                current.poll_interval_seconds,
+                fresh.poll_interval_seconds,
+            ),
+            (
+                "ignore",
+                tuple(item.pattern for item in current.ignore),
+                tuple(item.pattern for item in fresh.ignore),
+            ),
+            ("state_dir", current.state_dir, fresh.state_dir),
+            ("schema", current.schema, fresh.schema),
+            ("secrets_dir", current.secrets_dir, fresh.secrets_dir),
+            ("subscriptions_path", current.subscriptions_path, fresh.subscriptions_path),
+        )
+        for name, before, after in checks:
+            if before != after:
+                log.error("restart_required field=%s", name)
 
     def save(self, now: float) -> None:
         if self._fanout is not None:

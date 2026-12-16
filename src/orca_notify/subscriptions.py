@@ -71,6 +71,13 @@ class SubscriptionStore(Protocol):
     def validate(self, document: Mapping[str, object]) -> tuple[Subscription, ...]:
         """Validate a document. Do not install it."""
 
+    def set_targets(self, targets: frozenset[str]) -> bool:
+        """Rebind the known target set and re-validate the current snapshot.
+
+        Return True when a new valid snapshot was installed. On rejection, keep the
+        previous snapshot.
+        """
+
 
 def encode_document(entries: Sequence[Subscription]) -> dict[str, object]:
     """Encode entries as the stable document a writer can persist and `validate` again."""
@@ -293,3 +300,10 @@ class FileSubscriptionStore:
 
     def validate(self, document: Mapping[str, object]) -> tuple[Subscription, ...]:
         return validate_document(document, self._targets)
+
+    def set_targets(self, targets: frozenset[str]) -> bool:
+        if targets == self._targets:
+            return False
+        self._targets = targets
+        self._digest = None
+        return self.load()
