@@ -13,12 +13,20 @@ from pathlib import Path
 from types import FrameType
 
 from orca_notify import __version__
-from orca_notify.config import Config, ConfigError, CredentialError, load_config, load_credential
+from orca_notify.config import (
+    CREDENTIAL_NAME,
+    Config,
+    ConfigError,
+    CredentialError,
+    load_config,
+)
 from orca_notify.daemon import Daemon
 from orca_notify.outbox import Deliver, Delivery
 from orca_notify.payload import Payload
+from orca_notify.secrets import SecretSource, open_secret_source
 from orca_notify.sender import WebhookSender
 from orca_notify.source import run_list_command
+from orca_notify.subscriptions import SubscriptionError, validate_file
 
 log = logging.getLogger("orca_notify")
 
@@ -42,18 +50,34 @@ def _print_payload(payload: Payload) -> Delivery:
     return Delivery.DELIVERED
 
 
-def _build_deliver(config: Config, dry_run: bool) -> Deliver | None:
+def _build_deliver(config: Config, dry_run: bool, source: SecretSource) -> Deliver | None:
     if dry_run:
         return _print_payload
     if config.webhook_url is None:
         log.error("webhook_url_missing action=no_sends")
         return None
     try:
-        key = load_credential(config.credentials_dir)
+        key = source.load_secret(CREDENTIAL_NAME)
     except CredentialError as exc:
         log.error("%s action=no_sends", exc)
         return None
     return WebhookSender(config.webhook_url, key)
+
+
+def _build_target_delivers(
+    config: Config, dry_run: bool, source: SecretSource
+) -> dict[str, Deliver | None]:
+    delivers: dict[str, Deliver | None] = {}
+    for target in config.targets:
+        if dry_run:
+            delivers[target.name] = _print_payload
+            continue
+        try:
+            delivers[target.name] = WebhookSender(target.url, source.load_secret(target.credential))
+        except CredentialError as exc:
+            log.error("target_credential name=%s %s action=target_disabled", target.name, exc)
+            delivers[target.name] = None
+    return delivers
 
 
 def selftest(config: Config) -> int:
@@ -75,18 +99,59 @@ def selftest(config: Config) -> int:
     print("fields: " + (fields or "-"))
     print(f"other_fields: {result.unknown_fields}")
     print(f"schema_mismatch: {result.mismatches}")
-    print(f"webhook_url: {'ok' if config.webhook_url else 'missing'}")
-    if config.credentials_dir is None:
-        print("credential: not_checked (CREDENTIALS_DIRECTORY unset)")
+    source = open_secret_source(config.secrets_dir, config.credentials_dir)
+    creds_ready = False
+    fanout_ok = True
+    if config.targets:
+        print("webhook_url: not_used")
+        print(f"targets: {len(config.targets)}")
+        creds_ready = config.secrets_dir is not None or config.credentials_dir is not None
+        cred_ok = True
+        for target in config.targets:
+            if not creds_ready:
+                print(f"credential {target.name}: not_checked")
+                cred_ok = False
+                continue
+            try:
+                source.load_secret(target.credential)
+                print(f"credential {target.name}: ok")
+            except CredentialError as exc:
+                print(f"credential {target.name}: {str(exc).split()[0]}")
+                cred_ok = False
+        subs_ok = _print_subscriptions(config)
+        fanout_ok = creds_ready and cred_ok and subs_ok
+        print(f"fanout: {'ok' if fanout_ok else 'not_checked' if not creds_ready else 'fail'}")
     else:
-        try:
-            load_credential(config.credentials_dir)
-            print("credential: ok")
-        except CredentialError as exc:
-            print(f"credential: {str(exc).split()[0]}")
+        print(f"webhook_url: {'ok' if config.webhook_url else 'missing'}")
+        _print_legacy_credential(config, source)
     ok = result.mismatches == 0
     print(f"result: {'ok' if ok else 'fail'}")
+    if config.targets and creds_ready and not fanout_ok:
+        return 1
     return 0 if ok else 1
+
+
+def _print_legacy_credential(config: Config, source: SecretSource) -> None:
+    if config.secrets_dir is None and config.credentials_dir is None:
+        print("credential: not_checked (CREDENTIALS_DIRECTORY unset)")
+        return
+    try:
+        source.load_secret(CREDENTIAL_NAME)
+        print("credential: ok")
+    except CredentialError as exc:
+        print(f"credential: {str(exc).split()[0]}")
+
+
+def _print_subscriptions(config: Config) -> bool:
+    try:
+        entries = validate_file(
+            config.subscriptions_path, frozenset(target.name for target in config.targets)
+        )
+    except SubscriptionError as exc:
+        print(f"subscriptions: {exc}")
+        return False
+    print(f"subscriptions: {len(entries)}")
+    return True
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -107,6 +172,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "selftest":
         return selftest(config)
 
+    source = open_secret_source(config.secrets_dir, config.credentials_dir)
     stop = threading.Event()
 
     def _on_signal(signum: int, frame: FrameType | None) -> None:
@@ -114,11 +180,19 @@ def main(argv: list[str] | None = None) -> int:
 
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
-    daemon = Daemon(
-        config,
-        poll=lambda: run_list_command(config.list_cmd),
-        deliver=_build_deliver(config, args.dry_run),
-    )
+    if config.targets:
+        daemon = Daemon(
+            config,
+            poll=lambda: run_list_command(config.list_cmd),
+            deliver=None,
+            target_delivers=_build_target_delivers(config, args.dry_run, source),
+        )
+    else:
+        daemon = Daemon(
+            config,
+            poll=lambda: run_list_command(config.list_cmd),
+            deliver=_build_deliver(config, args.dry_run, source),
+        )
     log.info("started version=%s interval=%s", __version__, config.poll_interval_seconds)
     return daemon.run(stop, once=args.once)
 

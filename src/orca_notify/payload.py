@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 
 from orca_notify.transitions import Event
@@ -80,19 +80,58 @@ def build_event_payload(event: Event, *, host: str, schema: str, now: float) -> 
 
 
 def build_burst_payload(
-    count: int, kinds: Iterable[str], *, host: str, schema: str, now: float, window: int
+    count: int,
+    kinds: Iterable[str],
+    *,
+    host: str,
+    schema: str,
+    now: float,
+    window: int,
+    repos: Sequence[str] | None = None,
+    burst_key: str = "burst",
 ) -> Payload:
+    """Build a burst summary.
+
+    `repos=None` and `burst_key="burst"` are the single-webhook shape (golden payload).
+    Fan-out passes the collapsed repo labels and a per-target `burst_key` so two targets
+    do not share a summary id.
+    """
     safe_host = sanitize(host)
     payload: Payload = {key: None for key in ALLOWED_KEYS}
     payload.update(
         {
             "schema": sanitize(schema),
-            "event_id": compute_event_id(safe_host, "burst", None, "burst", "", window),
+            "event_id": compute_event_id(safe_host, burst_key, None, "burst", "", window),
             "host": safe_host,
             "event_kind": "burst",
             "observedAt": observed_at(now),
             "count": count,
             "kinds": sorted({k for k in kinds if k in EVENT_KINDS}),
+        }
+    )
+    if repos is not None:
+        listed = sorted({sanitize(item) for item in repos if item})
+        payload["repos"] = listed
+        if len(listed) == 1 and listed[0] != "-":
+            payload["repo"] = listed[0]
+    return payload
+
+
+def build_stop_notice(*, host: str, schema: str, now: float, target: str) -> Payload:
+    """One ops notice. `target` is the stopped target's name; subscriber events omit it."""
+    safe_host = sanitize(host)
+    safe_target = sanitize(target)
+    payload: Payload = {key: None for key in ALLOWED_KEYS}
+    payload.update(
+        {
+            "schema": sanitize(schema),
+            "event_id": compute_event_id(
+                safe_host, "ops", None, "target_stopped", safe_target, observed_at(now)
+            ),
+            "host": safe_host,
+            "event_kind": "target_stopped",
+            "observedAt": observed_at(now),
+            "target": safe_target,
         }
     )
     return payload
@@ -104,5 +143,11 @@ def is_allowed_payload(payload: object) -> bool:
         return False
     keys = set(payload)
     if payload.get("event_kind") == "burst":
-        return keys == set(ALLOWED_KEYS) | set(BURST_EXTRA_KEYS)
+        allowed = set(ALLOWED_KEYS) | set(BURST_EXTRA_KEYS)
+        if "repos" in keys:
+            repos = payload.get("repos")
+            if not isinstance(repos, list) or not all(isinstance(item, str) for item in repos):
+                return False
+            allowed.add("repos")
+        return keys == allowed
     return keys == set(ALLOWED_KEYS)

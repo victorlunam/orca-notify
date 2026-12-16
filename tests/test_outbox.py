@@ -156,6 +156,7 @@ def test_rate_cap_collapses_to_one_burst() -> None:
     assert len(bursts) == 1
     assert bursts[0]["count"] == 10
     assert bursts[0]["kinds"] == ["finished", "needs_input"]
+    assert "repos" not in bursts[0]
     assert ob.items == []
 
 

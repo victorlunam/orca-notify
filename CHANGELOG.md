@@ -1,0 +1,22 @@
+# Changelog
+
+## 0.3.0 (unreleased)
+
+Optional per-subscriber delivery. With no `[[targets]]` table, delivery stays the v0.2.0
+single webhook: same payloads, state file, rate cap, and credential id `webhook`.
+
+- `[[targets]]` plus a subscriptions file (`target`, `repo`, `workspace`). The fan-out loop
+  reads a store (`load`, `list`, `validate`); the built-in store is the TOML file, reloaded
+  when its mtime changes. An invalid file is kept out and the last valid snapshot stays.
+- Each target has its own 30/hour cap, outbox, and dedup state under `state_dir/targets/<name>/`.
+  A global ceiling (default 200/hour) collapses overflow into a per-target burst that lists the
+  repos. Unmatched events are dropped with one journal line and a daily count by repo.
+- HTTP 401/403/404 stops only that target, until the subscriptions file reloads or the service
+  restarts. One stop notice goes to `ops_target` when that target is set.
+- One root `0600` credential file per target via systemd `LoadCredential`. `SecretSource`
+  resolves the id; `secrets_dir` can point that at a directory a later writer owns. No secrets
+  in TOML, argv, or logs.
+
+## 0.2.0
+
+Single-webhook daemon. That path is what runs when `[[targets]]` is not set.

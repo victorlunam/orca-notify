@@ -21,9 +21,9 @@ Options:
   -h, --help   Show this help and exit
   --purge      Also remove /var/lib/orca-notify and the orca-notify system user
 
-Stops and disables orca-notify.service, removes the unit, /opt/orca-notify,
-and /etc/orca-notify (including webhook.env). State and the system user are
-kept unless --purge is set.
+Stops and disables orca-notify.service, removes the unit and its drop-in
+directory, /opt/orca-notify, and /etc/orca-notify (including webhook.env and
+credentials/). State and the system user are kept unless --purge is set.
 
 If this host was paired, revoke the device as the Orca user:
   orca-ide pair devices
@@ -56,6 +56,7 @@ fi
 
 systemctl disable --now orca-notify.service || true
 rm -f /etc/systemd/system/orca-notify.service
+rm -rf /etc/systemd/system/orca-notify.service.d
 systemctl daemon-reload
 
 rm -rf /opt/orca-notify

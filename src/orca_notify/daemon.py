@@ -5,19 +5,27 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from orca_notify.config import Config
-from orca_notify.outbox import Deliver, Outbox, atomic_write, load_state, state_to_json
+from orca_notify.fanout import Fanout
+from orca_notify.outbox import (
+    HEARTBEAT_SECONDS,
+    Deliver,
+    Outbox,
+    atomic_write,
+    load_state,
+    state_to_json,
+)
 from orca_notify.payload import build_event_payload
 from orca_notify.source import PollResult
+from orca_notify.subscriptions import FileSubscriptionStore, SubscriptionStore
 from orca_notify.transitions import TransitionDetector
 
 log = logging.getLogger("orca_notify.daemon")
 
 MAX_FAILED_POLLS = 5
-HEARTBEAT_SECONDS = 300.0
 EXIT_SOURCE_UNAVAILABLE = 3
 
 
@@ -29,6 +37,8 @@ class Daemon:
         poll: Callable[[], PollResult],
         deliver: Deliver | None,
         clock: Callable[[], float] = time.time,
+        target_delivers: Mapping[str, Deliver | None] | None = None,
+        subscription_store: SubscriptionStore | None = None,
     ) -> None:
         self._config = config
         self._poll = poll
@@ -38,18 +48,35 @@ class Daemon:
         self._failed_polls = 0
         self._last_saved: str | None = None
         self._last_write_at = 0.0
+        self._fanout: Fanout | None = None
         now = clock()
-        self.outbox = Outbox(host=config.host, schema=config.schema)
-        restored = load_state(self._state_path, self.outbox, now)
+        if config.targets:
+            store = subscription_store or FileSubscriptionStore(
+                config.subscriptions_path,
+                frozenset(target.name for target in config.targets),
+            )
+            self._fanout = Fanout(config, target_delivers or {}, store)
+            restored = self._fanout.restore(now)
+            self.outbox = None
+        else:
+            self.outbox = Outbox(host=config.host, schema=config.schema)
+            restored = load_state(self._state_path, self.outbox, now)
+            if deliver is None:
+                log.error("sending_disabled reason=no_webhook_or_credential")
         self.detector = TransitionDetector(config.ignore, restored)
-        if deliver is None:
-            log.error("sending_disabled reason=no_webhook_or_credential")
 
     @property
     def sending_enabled(self) -> bool:
+        if self._fanout is not None:
+            return self._fanout.sending_enabled
         return self._deliver is not None
 
     def tick(self) -> int | None:
+        if self._fanout is not None:
+            return self._tick_fanout()
+        return self._tick_legacy()
+
+    def _tick_legacy(self) -> int | None:
         """One cycle. Returns an exit code when the daemon must stop, else None."""
         result = self._poll()
         now = self._clock()
@@ -61,29 +88,61 @@ class Daemon:
                 log.error("source_unavailable failed_polls=%d", self._failed_polls)
                 self.save(now)
                 return EXIT_SOURCE_UNAVAILABLE
+        outbox = self.outbox
+        assert outbox is not None
         for event in self.detector.observe(result, int(now * 1000)):
             payload = build_event_payload(
                 event, host=self._config.host, schema=self._config.schema, now=now
             )
-            if self.outbox.enqueue(payload, now):
+            if outbox.enqueue(payload, now):
                 log.info(
                     "event_queued kind=%s event_id=%s", event.event_kind, payload["event_id"]
                 )
-        if not self.outbox.drain(self._deliver, now):
+        if not outbox.drain(self._deliver, now):
             self._deliver = None
             log.error("sending_stopped action=keep_polling")
         self.save(now)
         return None
 
+    def _tick_fanout(self) -> int | None:
+        fanout = self._fanout
+        if fanout is None:
+            return EXIT_SOURCE_UNAVAILABLE
+        result = self._poll()
+        now = self._clock()
+        if result.ok:
+            self._failed_polls = 0
+        else:
+            self._failed_polls += 1
+            if self._failed_polls >= MAX_FAILED_POLLS:
+                log.error("source_unavailable failed_polls=%d", self._failed_polls)
+                self.save(now)
+                return EXIT_SOURCE_UNAVAILABLE
+        fanout.begin_cycle()
+        for event in self.detector.observe(result, int(now * 1000)):
+            payload = build_event_payload(
+                event, host=self._config.host, schema=self._config.schema, now=now
+            )
+            fanout.route(payload, now)
+        fanout.drain(now)
+        self.save(now)
+        return None
+
     def save(self, now: float) -> None:
+        if self._fanout is not None:
+            self._fanout.save(self.detector.confirmed_states(), now)
+            return
+        outbox = self.outbox
+        if outbox is None:
+            return
         confirmed = self.detector.confirmed_states()
         # saved_at is a liveness heartbeat: rewrite when content changed, or at least every
         # HEARTBEAT_SECONDS, so a long quiet period never makes the file look stale.
-        fingerprint = state_to_json(self.outbox, confirmed, 0.0)
+        fingerprint = state_to_json(outbox, confirmed, 0.0)
         if fingerprint == self._last_saved and now - self._last_write_at < HEARTBEAT_SECONDS:
             return
         try:
-            atomic_write(self._state_path, state_to_json(self.outbox, confirmed, now))
+            atomic_write(self._state_path, state_to_json(outbox, confirmed, now))
             self._last_saved = fingerprint
             self._last_write_at = now
         except OSError as exc:

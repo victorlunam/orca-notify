@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from pathlib import Path
 
@@ -57,6 +58,23 @@ def run_all(d: Daemon, n: int) -> list[int | None]:
     return [d.tick() for _ in range(n)]
 
 
+def test_legacy_payload_matches_golden_file(tmp_path: Path) -> None:
+    sink = Sink()
+    working = poll(row("pane-7", "working"))
+    done = poll(row("pane-7", "done", updated_at=1765467064000))
+    daemon = Daemon(
+        config(tmp_path),
+        poll=Script(working, done, done),
+        deliver=sink,
+        clock=lambda: 1765467064.0,
+    )
+    run_all(daemon, 3)
+    golden = json.loads((Path(__file__).parent / "golden" / "finished.json").read_text())
+    assert sink.sent == [golden]
+    assert (tmp_path / "state.json").is_file()
+    assert not (tmp_path / "targets").exists()
+
+
 def test_finish_sends_exactly_one_event_and_persists(tmp_path: Path) -> None:
     sink = Sink()
     a_working, a_done = poll(row("a", "working")), poll(row("a", "done", updated_at=2))
@@ -107,6 +125,7 @@ def test_missing_credential_means_no_sends(tmp_path: Path) -> None:
                clock=Clock())
     run_all(d, 3)
     assert not d.sending_enabled
+    assert d.outbox is not None
     assert len(d.outbox.items) == 1  # queued, never sent; expires by TTL
 
 
