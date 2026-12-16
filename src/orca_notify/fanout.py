@@ -127,6 +127,7 @@ class Fanout:
                 continue
             self._stopped.discard(target.name)
             self._notified.discard(target.name)
+            self._reported_to = {pair for pair in self._reported_to if pair[1] != target.name}
             self._pending_notices.discard(target.name)
             self._skip_until.pop(target.name, None)
             self._timeout_strikes.pop(target.name, None)
@@ -137,10 +138,32 @@ class Fanout:
         for name in list(self._identity):
             if name in seen:
                 continue
-            self._identity.pop(name, None)
-            self._delivers[name] = None
-            self._stopped.add(name)
+            self._drop_target(name)
         return tuple(resumed)
+
+    def _drop_target(self, name: str) -> None:
+        outbox = self._outboxes.pop(name, None)
+        dropped = 0 if outbox is None else len(outbox.items) + outbox.burst_count
+        log.info("target_outbox_dropped name=%s count=%d", name, dropped)
+        self._target_fp.pop(name, None)
+        path = self._target_path(name)
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            log.error("state_write_failed target=%s errno=%s", name, exc.errno)
+        self._identity.pop(name, None)
+        self._delivers.pop(name, None)
+        self._stopped.discard(name)
+        self._notified.discard(name)
+        self._reported_to = {pair for pair in self._reported_to if pair[1] != name}
+        self._credential_gaps.discard(name)
+        self._pending_notices.discard(name)
+        self._notice_after.pop(name, None)
+        self._notice_strikes.pop(name, None)
+        self._skip_until.pop(name, None)
+        self._timeout_strikes.pop(name, None)
 
     def apply_live(
         self,

@@ -58,6 +58,7 @@ class Daemon:
         self._env = dict(env or {})
         self._deliver_factory = deliver_factory
         self._config_digest: str | None = None
+        self._restart_logged: dict[str, object] = {}
         self._subscriptions: SubscriptionStore | None = None
         now = clock()
         if config.targets:
@@ -211,8 +212,13 @@ class Daemon:
             ("subscriptions_path", current.subscriptions_path, fresh.subscriptions_path),
         )
         for name, before, after in checks:
-            if before != after:
-                log.error("restart_required field=%s", name)
+            if before == after:
+                self._restart_logged.pop(name, None)
+                continue
+            if self._restart_logged.get(name) == after:
+                continue
+            log.error("restart_required field=%s", name)
+            self._restart_logged[name] = after
 
     def save(self, now: float) -> None:
         if self._fanout is not None:

@@ -529,13 +529,13 @@ def test_new_target_is_known_to_subscriptions_before_the_next_file(
     assert "unknown_target name=team-c" not in caplog.text
 
 
-def test_removing_a_subscribed_target_keeps_the_last_good_file(
+def test_removing_a_subscribed_target_drops_its_routes_and_outbox(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     subs = tmp_path / "subscriptions.toml"
     subs.write_text(
-        '[[subscriptions]]\ntarget = "team-a"\nrepo = "*"\n'
-        '[[subscriptions]]\ntarget = "team-b"\nrepo = "*"\n'
+        '[[subscriptions]]\ntarget = "team-a"\nrepo = "my-app"\n'
+        '[[subscriptions]]\ntarget = "team-b"\nrepo = "other-app"\n'
     )
     config_path = tmp_path / "config.toml"
     config_path.write_text(
@@ -549,7 +549,7 @@ def test_removing_a_subscribed_target_keeps_the_last_good_file(
     cfg = load_config(config_path, {})
     daemon = Daemon(
         cfg,
-        poll=Script(poll(row("a", "working")), poll(row("a", "working"))),
+        poll=Script(*(poll(row("a", "working")) for _ in range(3))),
         deliver=None,
         target_delivers=factory(cfg),
         config_path=config_path,
@@ -558,16 +558,27 @@ def test_removing_a_subscribed_target_keeps_the_last_good_file(
         clock=Clock(),
     )
     daemon.tick()
+    assert daemon._fanout is not None
     assert daemon._subscriptions is not None
-    assert {item.target for item in daemon._subscriptions.list()} == {"team-a", "team-b"}
-    caplog.set_level(logging.ERROR)
+    queued = _payload("other-app")
+    daemon._fanout.route(queued, 0)
+    assert len(daemon._fanout._outboxes["team-b"].items) == 1
+    caplog.set_level(logging.INFO)
     config_path.write_text(_fanout_config(tmp_path, subs, _target_block("team-a")))
     daemon.tick()
-    assert "subscriptions_rejected" in caplog.text
-    assert "unknown_target name=team-b" in caplog.text
-    assert "keep_last_good" in caplog.text
-    assert daemon._subscriptions is not None
-    assert {item.target for item in daemon._subscriptions.list()} == {"team-a", "team-b"}
+    assert "subscription_target_removed name=team-b" in caplog.text
+    assert "target_outbox_dropped name=team-b count=1" in caplog.text
+    assert "subscriptions_rejected" not in caplog.text
+    assert {item.target for item in daemon._subscriptions.list()} == {"team-a"}
+    assert "team-b" not in daemon._fanout._outboxes
+    caplog.clear()
+    config_path.write_text(
+        _fanout_config(tmp_path, subs, "global_rate_limit = 50", _target_block("team-a"))
+    )
+    daemon.tick()
+    assert "subscription_target_removed" not in caplog.text
+    daemon._fanout.route(_payload("other-app"), 1)
+    assert "event_unrouted repo=other-app" in caplog.text
 
 
 def test_ops_target_and_global_rate_limit_apply_live(
@@ -694,7 +705,7 @@ def test_unsafe_config_fields_log_restart_required(
     cfg = load_config(config_path, {})
     daemon = Daemon(
         cfg,
-        poll=Script(poll(row("a", "working")), poll(row("a", "working"))),
+        poll=Script(*(poll(row("a", "working")) for _ in range(3))),
         deliver=None,
         target_delivers=factory(cfg),
         config_path=config_path,
@@ -714,11 +725,55 @@ def test_unsafe_config_fields_log_restart_required(
         )
     )
     daemon.tick()
-    assert "restart_required field=host" in caplog.text
-    assert "restart_required field=subscriptions_path" in caplog.text
+    assert caplog.text.count("restart_required field=host") == 1
+    assert caplog.text.count("restart_required field=subscriptions_path") == 1
+    config_path.write_text(
+        _fanout_config(
+            tmp_path,
+            other,
+            'host = "other-host"',
+            "global_rate_limit = 50",
+            _target_block("team-a"),
+        )
+    )
+    daemon.tick()
+    assert caplog.text.count("restart_required field=host") == 1
+    assert caplog.text.count("restart_required field=subscriptions_path") == 1
+    assert daemon._config.global_rate_limit == 50
+    config_path.write_text(
+        _fanout_config(
+            tmp_path,
+            other,
+            'host = "third-host"',
+            "global_rate_limit = 50",
+            _target_block("team-a"),
+        )
+    )
+    daemon.tick()
+    assert caplog.text.count("restart_required field=host") == 2
     assert daemon._config.host == "build-vm-1"
     assert daemon._subscriptions.path == original
     assert daemon._subscriptions.list() == (Subscription("team-a", "my-app"),)
+
+
+def test_resumed_target_is_reported_again_when_it_stops(tmp_path: Path) -> None:
+    store = MemoryStore((Subscription("team-a", "*"),))
+    ops = Sink()
+    fan = Fanout(
+        _config(tmp_path, _target("team-a"), _target("ops"), ops_target="ops"),
+        {"team-a": Sink(Delivery.STOP), "ops": ops},
+        store,
+    )
+    fan.begin_cycle()
+    fan.route(_payload(), 0)
+    fan.drain(0)
+    assert [item["target"] for item in ops.sent] == ["team-a"]
+    again = Sink(Delivery.STOP)
+    changed = Target("team-a", "https://hooks.example.com/team-a-2", "team-a")
+    fan.update_targets((changed, _target("ops")), {"team-a": again, "ops": ops})
+    fan.drain(1)
+    assert len(again.sent) == 1
+    assert [item["target"] for item in ops.sent] == ["team-a", "team-a"]
 
 
 def test_config_reload_hashes_and_parses_one_read(

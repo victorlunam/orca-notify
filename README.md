@@ -206,9 +206,12 @@ targets keep sending. The attempt that times out can still take the full 10s.
 HTTP 401, 403, or 404 (or a refused redirect) stops **only that target**. A subscriptions reload
 does not resume it. It resumes when that target's `url` or `credential` changes, when the target
 is added again, or when the service restarts. A config reload also applies `ops_target` and
-`global_rate_limit`, and re-validates the subscriptions file against the new target set (a
-rejection keeps the last good routes). Other fields, including `subscriptions_path`, stay as they
-were and log `restart_required field=<name>`. The journal gets an error. If `ops_target` names a
+`global_rate_limit`, and re-reads the subscriptions file against the new target set. Routes for a
+target that was removed are dropped (`subscription_target_removed`) and that target's outbox is
+discarded; later events for those routes are `event_unrouted`. Any other invalid file still keeps
+the last good routes. Other fields, including `subscriptions_path`, stay as they were and log
+`restart_required field=<name>` only when that field's new value changes. The journal gets an
+error. If `ops_target` names a
 target, that target gets one stop notice. The notice is marked sent only after the POST succeeds
 (or the receiver rejects it). A timeout or a network error is tried again later. A missing
 credential logs an error and sends that same notice once it succeeds. Other targets keep sending.

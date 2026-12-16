@@ -259,6 +259,7 @@ class FileSubscriptionStore:
         self._digest: str | None = None
         self._missing_logged = False
         self._unreadable_logged = False
+        self._announced_removed: set[str] = set()
 
     def load(self) -> bool:
         try:
@@ -279,20 +280,14 @@ class FileSubscriptionStore:
             self._unreadable_logged = False
             return False
         try:
-            entries = _parse_bytes(data, self._targets)
+            entries = _parse_bytes(data, self._targets | self._announced_removed)
         except SubscriptionError as exc:
             log.error("subscriptions_rejected reason=%s action=keep_last_good", exc)
             self._digest = digest
             self._missing_logged = False
             self._unreadable_logged = False
             return False
-        self._entries = entries
-        self._digest = digest
-        self._missing_logged = False
-        self._unreadable_logged = False
-        covered = {entry.target for entry in entries}
-        for name in sorted(self._targets - covered - self.quiet):
-            log.warning("target_without_subscriptions name=%s", name)
+        self._install(entries, digest)
         return True
 
     def list(self) -> tuple[Subscription, ...]:
@@ -302,8 +297,57 @@ class FileSubscriptionStore:
         return validate_document(document, self._targets)
 
     def set_targets(self, targets: frozenset[str]) -> bool:
+        """Switch the known targets. Routes to removed targets are dropped, not rejected."""
         if targets == self._targets:
             return False
+        removed = self._targets - targets
         self._targets = targets
         self._digest = None
-        return self.load()
+        try:
+            data = self.path.read_bytes()
+        except FileNotFoundError:
+            self._forget_removed(removed)
+            if not self._missing_logged:
+                log.error("subscriptions_missing action=keep_last_good")
+                self._missing_logged = True
+            return False
+        except OSError as exc:
+            self._forget_removed(removed)
+            if not self._unreadable_logged:
+                log.error("subscriptions_unreadable errno=%s action=keep_last_good", exc.errno)
+                self._unreadable_logged = True
+            return False
+        digest = hashlib.sha256(data).hexdigest()
+        try:
+            entries = _parse_bytes(data, self._targets | removed)
+        except SubscriptionError as exc:
+            log.error("subscriptions_rejected reason=%s action=keep_last_good", exc)
+            self._digest = digest
+            self._forget_removed(removed)
+            return False
+        self._forget_removed(removed)
+        self._install(entries, digest)
+        return True
+
+    def _forget_removed(self, removed: frozenset[str]) -> None:
+        if not removed:
+            return
+        gone = {entry.target for entry in self._entries if entry.target in removed}
+        self._entries = tuple(entry for entry in self._entries if entry.target not in removed)
+        self._announce_removed(gone)
+
+    def _install(self, entries: tuple[Subscription, ...], digest: str) -> None:
+        gone = {entry.target for entry in entries if entry.target not in self._targets}
+        self._announce_removed(gone)
+        self._entries = tuple(entry for entry in entries if entry.target in self._targets)
+        self._digest = digest
+        self._missing_logged = False
+        self._unreadable_logged = False
+        covered = {entry.target for entry in self._entries}
+        for name in sorted(self._targets - covered - self.quiet):
+            log.warning("target_without_subscriptions name=%s", name)
+
+    def _announce_removed(self, names: set[str]) -> None:
+        for name in sorted(names - self._announced_removed):
+            log.warning("subscription_target_removed name=%s", name)
+            self._announced_removed.add(name)
