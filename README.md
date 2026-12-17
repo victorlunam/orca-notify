@@ -240,6 +240,111 @@ with the same `event_id` and the same payload bytes. Receivers dedup on `event_i
    in the old single-webhook outbox are not copied into a target, so they are dropped at cutover.
    New events use `state_dir/targets/<name>/`.
 
+## Enrollment (optional, off by default)
+
+Set `enrollment_enabled = true` to let a bot register its own target. Leave it unset and the
+daemon behaves as Stage 1: the same store, the same fan-out, and no listener. `webhook_url` and
+enrollment together are a config error. While enrollment is on, `subscriptions_path` must be
+inside `state_dir`, because the service runs with `ProtectSystem=strict` and cannot write
+`/etc`.
+
+The listener binds one interface address (`enrollment_bind`, default `127.0.0.1`, port
+`8790`). Deploy it on the tailnet interface and set `enrollment_tls_cert` and
+`enrollment_tls_key` together. It does not start without TLS unless
+`enrollment_allow_plaintext = true`, which is for tests. A missing fleet key is logged and the
+daemon keeps polling; it does not exit. Calls are rate limited
+(`enrollment_rate_limit` per `enrollment_rate_window_seconds`, default 10 per 60 seconds).
+Every call is appended to `state_dir/enrollment/audit.log` with the action, result, target
+name, and remote address. The log has no secrets.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enrollment_enabled` | `false` | Open the listener. |
+| `enrollment_bind` | `127.0.0.1` | One interface address. Unspecified addresses are rejected. |
+| `enrollment_port` | `8790` | Listener port. `0` picks an ephemeral port. |
+| `enrollment_tls_cert` / `enrollment_tls_key` | unset | Both, or neither. TLS 1.2 or newer. |
+| `enrollment_allow_plaintext` | `false` | Tests only. |
+| `enrollment_credential` | `enrollment` | Fleet key id. Re-read on every register. |
+| `enrollment_ttl_seconds` | `3600` | How long a pending enrollment or rotation may sit. |
+| `enrollment_stop_ttl_seconds` | `604800` | Remove a subscription after this long stopped. |
+| `enrollment_rate_limit` | `10` | Enrollment calls per window, per remote. |
+| `enrollment_rate_window_seconds` | `60` | Rate-limit window. |
+| `enrollment_notice_target` | unset | Operator target notified after a change. |
+| `signature_header` | `X-Orca-Signature` | Header for HMAC deliveries. |
+
+A target's `auth` is `bearer` (the Stage 1 `Authorization: Bearer` header) or `hmac`.
+Enrolled targets use `hmac`. The value is `t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">`.
+Subscriber event bodies stay the 13-key payload; the signature is only a header.
+
+### Flow
+
+1. `POST /v1/register` with `Authorization: Bearer <fleet key>` and
+   `{"target","url","subscriptions":[{"repo","workspace"}]}`. The name uses the same rules as
+   a config target. The URL is `https://` with no query or fragment. An unknown name is
+   created. A name already declared in `[[targets]]` is refused, and so is a name equal to
+   the fleet credential id or any `[[targets]].credential` id. A second register of an active
+   target is refused. Replacing a still-pending name is allowed and issues a new pair; the
+   previous management token stops working. The fleet key is shared, so another holder can
+   take a name that is still pending.
+2. The response is `201` and contains `delivery_secret` and `management_token` once, plus
+   `test_delivery: not_sent`. The bot installs the delivery secret before any signed POST can
+   be checked, so the test is a separate call.
+3. `POST /v1/test` with the management token and `{"target"}`. The daemon POSTs a signed test
+   event (`schema` `factory.orca-enrollment/1`, `event_kind` `test`, `target`, `nonce`,
+   `observedAt`) to the routine URL. The HTTP response says whether that POST was delivered.
+   It does not repeat the nonce.
+4. `POST /v1/confirm` with `{"target","nonce"}`. The subscription stays out of the fan-out
+   until this matches. It then becomes `active` and is written into the subscription file.
+   Pending rows expire. A later edit uses `GET`, `PUT`, or `DELETE /v1/subscriptions` with
+   the same token. `POST /v1/rotate` issues a new delivery secret and repeats test plus
+   confirm. If that confirmation expires, the previous secret and the current routes stay.
+
+The management token is stored as SHA-256 only. It is not written to disk. The delivery
+secret is `state_dir/enrollment/secrets/<target>` (mode `0600`, `ORCA_NOTIFY_KEY=...`),
+which is not the directory `secrets_dir` reads. A bot that loses the register response
+registers again while the name is still pending. The copy it installs is the one in the
+HTTPS response: the secret crosses the network once, over TLS, after the fleet key has
+been presented. Do not put the listener on a public interface, and do not enable plaintext
+outside tests. Access and audit lines record status, action, target name, and remote
+address only.
+
+Enrollment writes go through the same checks as the file store and the same temp-file rename.
+A rejected write leaves the last good file in place. On startup the daemon republishes active
+enrollments from `state_dir/enrollment/state.json`. Hand edits to enrolled routes are replaced
+on the next reconcile; routes for `[[targets]]` are kept. Comments in the file can be dropped
+when that rewrite runs. A corrupt state file turns the listener off and does not publish.
+
+After each new or changed active subscription the daemon notifies `enrollment_notice_target`
+(`event_kind` `subscription_changed`, `change` `created`, `updated`, `removed`, or `rotated`).
+It does not wait for approval. If the notice target is unset, the audit line says `skipped`.
+
+The fleet key is the credential id `enrollment_credential`, same file format as any other key,
+read again on every register. Replacing the file stops new registrations. Delivery secrets and
+management tokens that already exist keep working.
+
+An enrolled target that stays stopped for `enrollment_stop_ttl_seconds` (default 7 days)
+loses its subscription. A target declared in `[[targets]]` keeps its routes; stopping it
+does not delete them. The clock is stored in the enrollment state and is cleared only when
+a delivery succeeds, so a restart does not reset it. This removal runs only while enrollment
+is enabled.
+
+`python3 -m orca_notify subscriptions list` prints each target's status, auth, source
+(`config` or `enrolled`), repo, workspace, and URL. It prints no secrets, hashes, or nonces.
+
+### Turning enrollment off
+
+To keep a bot that enrolled itself, add a `[[targets]]` entry with `auth = "hmac"` and the
+same URL, and install `state_dir/enrollment/secrets/<name>` with `LoadCredential` (it is
+already `ORCA_NOTIFY_KEY=...`). Copy that file out before deleting the enrollment directory.
+Otherwise delete that target's rows from the subscription file
+**before** disabling enrollment. A file that still names a target missing from `[[targets]]`
+is rejected as a whole, and every route stops until the rows are removed or the targets are
+declared.
+
+Then set `enrollment_enabled = false` and restart. Delete or rotate the fleet key so new
+registrations stop. Delete `state_dir/enrollment` to drop pending state. Active routes live
+in the subscription file, not in that directory.
+
 ## Install
 
 `scripts/install.sh` installs a pinned tree at `/opt/orca-notify/<tag>`, points
@@ -415,10 +520,13 @@ daemon and the agents' user; prefer pairing.
 ```
 python3 -m orca_notify [run] [--config PATH] [--state-dir DIR] [--once] [--dry-run] [-v]
 python3 -m orca_notify selftest [--config PATH]
+python3 -m orca_notify subscriptions list [--config PATH]
 ```
 
 - `selftest` runs the list command once and prints only key names and counts (never values);
-  exit 0 when the schema matches. Run it after every Orca upgrade.
+  exit 0 when the schema matches. Run it after every Orca upgrade. It also prints
+  `enrollment: disabled` unless the listener is enabled.
+- `subscriptions list` prints targets and subscription state. It prints no secrets.
 - `--dry-run` prints payloads to stdout instead of sending; `--once` runs a single cycle.
 
 ## Local checks

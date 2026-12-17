@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 
@@ -28,6 +28,10 @@ from orca_notify.payload import Payload, build_stop_notice, observed_at
 from orca_notify.subscriptions import SubscriptionStore, matching_targets
 
 log = logging.getLogger("orca_notify.fanout")
+
+
+def _target_identity(target: Target) -> tuple[str, str, str, int]:
+    return (target.url, target.credential, target.auth, target.generation)
 
 _STATES = frozenset({"working", "blocked", "waiting", "done"})
 _SHARED_VERSION = 1
@@ -55,7 +59,10 @@ class Fanout:
         self._notice_strikes: dict[str, int] = {}
         self._skip_until: dict[str, float] = {}
         self._timeout_strikes: dict[str, int] = {}
-        self._identity: dict[str, tuple[str, str]] = {}
+        self._identity: dict[str, tuple[str, str, str, int]] = {}
+        # Optional. The enrollment service sets these; Stage 1 leaves them unset.
+        self.on_stop: Callable[[str, float], None] | None = None
+        self.on_delivered: Callable[[str, float], None] | None = None
         self._unrouted_day = ""
         self._unrouted: dict[str, int] = {}
         self._shared_fp: str | None = None
@@ -72,7 +79,7 @@ class Fanout:
                 budget=self._budget,
                 target_name=target.name,
             )
-            self._identity[target.name] = (target.url, target.credential)
+            self._identity[target.name] = _target_identity(target)
             if self._delivers[target.name] is None:
                 log.error("target_disabled name=%s reason=no_credential", target.name)
                 self._credential_gaps.add(target.name)
@@ -97,23 +104,43 @@ class Fanout:
         """Reload subscriptions. A routing change does not resume a stopped target."""
         self._store.load()
 
+    def deliver_for(self, name: str) -> Deliver | None:
+        """Current sender, or None when the target is stopped or has no credential."""
+        if name in self._stopped:
+            return None
+        return self._delivers.get(name)
+
     def update_targets(
-        self, targets: tuple[Target, ...], delivers: Mapping[str, Deliver | None]
+        self,
+        targets: tuple[Target, ...],
+        delivers: Mapping[str, Deliver | None],
+        *,
+        now: float | None = None,
     ) -> tuple[str, ...]:
-        """Resume targets that are new or whose url or credential changed."""
+        """Resume targets that are new or whose url, credential, auth, or generation changed.
+
+        `now` restores a newly created outbox from disk. Callers that omit it keep the
+        Stage 1 behavior: a new target starts with an empty outbox.
+        """
         resumed: list[str] = []
         seen: set[str] = set()
         for target in targets:
             seen.add(target.name)
-            identity = (target.url, target.credential)
+            identity = _target_identity(target)
             if target.name not in self._outboxes:
-                self._outboxes[target.name] = Outbox(
+                outbox = Outbox(
                     host=self._config.host,
                     schema=self._config.schema,
                     track_repos=True,
                     budget=self._budget,
                     target_name=target.name,
                 )
+                self._outboxes[target.name] = outbox
+                if now is not None:
+                    load_state(self._target_path(target.name), outbox, now)
+                    outbox.track_repos = True
+                    outbox.budget = self._budget
+                    outbox.target_name = target.name
             changed = self._identity.get(target.name) != identity
             self._identity[target.name] = identity
             self._delivers[target.name] = delivers.get(target.name)
@@ -135,6 +162,7 @@ class Fanout:
             self._notice_strikes.pop(target.name, None)
             resumed.append(target.name)
             log.info("target_resumed name=%s reason=config", target.name)
+        self._config = replace(self._config, targets=tuple(targets))
         for name in list(self._identity):
             if name in seen:
                 continue
@@ -253,6 +281,8 @@ class Fanout:
             return
         self._stopped.add(name)
         log.error("target_stopped name=%s action=no_retry", name)
+        if self.on_stop is not None:
+            self.on_stop(name, now)
         self._notify(name, now)
 
     def _flush_notices(self, now: float) -> None:
@@ -271,6 +301,8 @@ class Fanout:
             elif result is Delivery.DELIVERED:
                 self._timeout_strikes.pop(name, None)
                 self._skip_until.pop(name, None)
+                if self.on_delivered is not None:
+                    self.on_delivered(name, now)
             return result
 
         return wrapped

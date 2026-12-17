@@ -40,6 +40,7 @@ def test_selftest_prints_counts_only(tmp_path: Path) -> None:
     proc = run_cli(["selftest"], doc, tmp_path)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     out = proc.stdout
+    assert "enrollment: disabled" in out
     assert "agents: 3" in out and "done=1 waiting=1 working=1" in out
     assert "schema_mismatch: 0" in out and "result: ok" in out
     assert "credential: not_checked" in out

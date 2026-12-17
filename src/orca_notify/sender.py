@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import http.client
 import json
 import logging
+import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from email.message import Message
 from typing import IO
 
@@ -50,8 +54,23 @@ def encode(payload: Payload) -> bytes:
     return json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("ascii")
 
 
+def delivery_signature(secret: str, body: bytes, timestamp: int) -> str:
+    """Stripe-style value: `t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<body>">`."""
+    mac = hmac.new(
+        secret.encode("ascii"),
+        f"{timestamp}.".encode("ascii") + body,
+        hashlib.sha256,
+    ).hexdigest()
+    return f"t={timestamp},v1={mac}"
+
+
 class WebhookSender:
-    """POST one payload. Never logs the URL, the key, or the response body."""
+    """POST one payload. Never logs the URL, the key, or the response body.
+
+    `auth="bearer"` sends `Authorization: Bearer` (Stage 1). `auth="hmac"` signs the
+    raw body and sets `signature_header` instead. The header spelling is preserved;
+    HTTP libraries otherwise rewrite it.
+    """
 
     def __init__(
         self,
@@ -60,27 +79,42 @@ class WebhookSender:
         *,
         timeout: float = POST_TIMEOUT_SECONDS,
         opener: urllib.request.OpenerDirector | None = None,
+        auth: str = "bearer",
+        signature_header: str = "X-Orca-Signature",
+        clock: Callable[[], float] = time.time,
     ) -> None:
+        if auth not in {"bearer", "hmac"}:
+            raise ValueError("auth")
         self._url = validate_webhook_url(url)
         self._key = key
         self._timeout = timeout
         self._opener = opener or make_opener()
+        self._auth = auth
+        self._signature_header = signature_header
+        self._clock = clock
 
     def __repr__(self) -> str:
         return "WebhookSender(<redacted>)"
 
     def __call__(self, payload: Payload) -> Delivery:
         # The URL was checked by validate_webhook_url: https:// only.
+        body = encode(payload)
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": f"orca-notify/{__version__}",
+        }
+        if self._auth == "bearer":
+            headers["Authorization"] = f"Bearer {self._key}"
         request = urllib.request.Request(  # noqa: S310
             self._url,
-            data=encode(payload),
+            data=body,
             method="POST",
-            headers={
-                "Authorization": f"Bearer {self._key}",
-                "Content-Type": "application/json",
-                "User-Agent": f"orca-notify/{__version__}",
-            },
+            headers=headers,
         )
+        if self._auth == "hmac":
+            request.headers[self._signature_header] = delivery_signature(
+                self._key, body, int(self._clock())
+            )
         try:
             with self._opener.open(request, timeout=self._timeout) as response:
                 status = int(response.status)
