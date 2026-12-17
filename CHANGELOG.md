@@ -6,10 +6,10 @@ Optional enrollment listener. It is off unless `enrollment_enabled = true`. With
 stays the v0.3.0 fan-out (or the single webhook when there are no `[[targets]]`).
 
 - `POST /v1/register` takes a fleet enrollment key and may create a target. The daemon writes that
-  target's delivery secret as a root `0600` `ORCA_NOTIFY_KEY=` file under `state_dir/secrets/`.
-  The management token is stored only as a SHA-256. Both values are returned once in the HTTPS
-  response and, until confirm or expiry, in `state_dir/enrollment/once/<target>` (mode `0600`),
-  because a remote bot cannot read a file on the server.
+  target's delivery secret as a root `0600` `ORCA_NOTIFY_KEY=` file under
+  `state_dir/enrollment/secrets/`, separate from `secrets_dir`. The management token is stored
+  only as a SHA-256 and is returned once in the HTTPS response. A name equal to the fleet
+  credential id or any target credential id is refused.
 - The subscription stays pending until the bot installs the delivery secret, `POST /v1/test`
   receives a signed test event, and `POST /v1/confirm` repeats that nonce with the management
   token. Unconfirmed enrollments expire. The same test and confirm repeat on delivery-secret
@@ -21,8 +21,9 @@ stays the v0.3.0 fan-out (or the single webhook when there are no `[[targets]]`)
   temp-file rename. An invalid write keeps the last good snapshot.
 - Every enrollment call is audited without secrets, and calls are rate limited. After each new
   or changed subscription the daemon notifies `enrollment_notice_target`. It does not wait for
-  approval. A target that has been stopped for `enrollment_stop_ttl_seconds` (default 7 days)
-  loses its subscription. That removal runs only while enrollment is enabled. The fleet key is
+  approval. An enrolled target that has been stopped for `enrollment_stop_ttl_seconds`
+  (default 7 days) loses its subscription. Targets declared in `[[targets]]` keep their routes.
+  That removal runs only while enrollment is enabled. The fleet key is
   re-read on every register; rotating it blocks new registrations and leaves existing secrets
   and tokens valid.
 - `orca-notify subscriptions list` prints targets and subscription state and no secrets.

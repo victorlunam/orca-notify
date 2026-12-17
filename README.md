@@ -281,8 +281,11 @@ Subscriber event bodies stay the 13-key payload; the signature is only a header.
 1. `POST /v1/register` with `Authorization: Bearer <fleet key>` and
    `{"target","url","subscriptions":[{"repo","workspace"}]}`. The name uses the same rules as
    a config target. The URL is `https://` with no query or fragment. An unknown name is
-   created. A name already declared in `[[targets]]` is refused, and so is a second register
-   of an active target. Replacing a still-pending name is allowed and issues a new pair.
+   created. A name already declared in `[[targets]]` is refused, and so is a name equal to
+   the fleet credential id or any `[[targets]].credential` id. A second register of an active
+   target is refused. Replacing a still-pending name is allowed and issues a new pair; the
+   previous management token stops working. The fleet key is shared, so another holder can
+   take a name that is still pending.
 2. The response is `201` and contains `delivery_secret` and `management_token` once, plus
    `test_delivery: not_sent`. The bot installs the delivery secret before any signed POST can
    be checked, so the test is a separate call.
@@ -296,14 +299,14 @@ Subscriber event bodies stay the 13-key payload; the signature is only a header.
    the same token. `POST /v1/rotate` issues a new delivery secret and repeats test plus
    confirm. If that confirmation expires, the previous secret and the current routes stay.
 
-The management token is stored as SHA-256 only. The delivery secret is
-`state_dir/secrets/<target>` (mode `0600`, `ORCA_NOTIFY_KEY=...`). Both values are also
-written to `state_dir/enrollment/once/<target>` (mode `0600`) until confirm, expiry, or
-removal, so an operator on the same host can recover a lost response. A remote bot cannot
-read that file. The copy it installs is the one in the HTTPS response. That is the tradeoff:
-the secret crosses the network once, over TLS, to a bot that has already presented the fleet
-key. Do not put the listener on a public interface, and do not enable plaintext outside tests.
-Access and audit lines record status, action, target name, and remote address only.
+The management token is stored as SHA-256 only. It is not written to disk. The delivery
+secret is `state_dir/enrollment/secrets/<target>` (mode `0600`, `ORCA_NOTIFY_KEY=...`),
+which is not the directory `secrets_dir` reads. A bot that loses the register response
+registers again while the name is still pending. The copy it installs is the one in the
+HTTPS response: the secret crosses the network once, over TLS, after the fleet key has
+been presented. Do not put the listener on a public interface, and do not enable plaintext
+outside tests. Access and audit lines record status, action, target name, and remote
+address only.
 
 Enrollment writes go through the same checks as the file store and the same temp-file rename.
 A rejected write leaves the last good file in place. On startup the daemon republishes active
@@ -319,9 +322,11 @@ The fleet key is the credential id `enrollment_credential`, same file format as 
 read again on every register. Replacing the file stops new registrations. Delivery secrets and
 management tokens that already exist keep working.
 
-A target that stays stopped for `enrollment_stop_ttl_seconds` (default 7 days) loses its
-subscription. The clock is stored in the enrollment state and is cleared only when a delivery
-succeeds, so a restart does not reset it. This removal runs only while enrollment is enabled.
+An enrolled target that stays stopped for `enrollment_stop_ttl_seconds` (default 7 days)
+loses its subscription. A target declared in `[[targets]]` keeps its routes; stopping it
+does not delete them. The clock is stored in the enrollment state and is cleared only when
+a delivery succeeds, so a restart does not reset it. This removal runs only while enrollment
+is enabled.
 
 `python3 -m orca_notify subscriptions list` prints each target's status, auth, source
 (`config` or `enrolled`), repo, workspace, and URL. It prints no secrets, hashes, or nonces.
@@ -329,8 +334,9 @@ succeeds, so a restart does not reset it. This removal runs only while enrollmen
 ### Turning enrollment off
 
 To keep a bot that enrolled itself, add a `[[targets]]` entry with `auth = "hmac"` and the
-same URL, and install `state_dir/secrets/<name>` with `LoadCredential` (it is already
-`ORCA_NOTIFY_KEY=...`). Otherwise delete that target's rows from the subscription file
+same URL, and install `state_dir/enrollment/secrets/<name>` with `LoadCredential` (it is
+already `ORCA_NOTIFY_KEY=...`). Copy that file out before deleting the enrollment directory.
+Otherwise delete that target's rows from the subscription file
 **before** disabling enrollment. A file that still names a target missing from `[[targets]]`
 is rejected as a whole, and every route stops until the rows are removed or the targets are
 declared.

@@ -117,6 +117,10 @@ def call(
     )
 
 
+def delivery_file(box: World, name: str = "team-a") -> Path:
+    return box.state / "enrollment" / "secrets" / name
+
+
 def world(
     tmp_path: Path,
     *,
@@ -125,11 +129,19 @@ def world(
     stop_ttl: float = 604800,
     fleet: str = FLEET,
     write_fleet: bool = True,
+    fleet_in_secrets_dir: bool = False,
+    shadow_credential: str = "shadow",
 ) -> World:
     root = tmp_path / "state"
     root.mkdir()
     creds = tmp_path / "creds"
-    if write_fleet:
+    secrets_dir: Path | None = None
+    if fleet_in_secrets_dir:
+        secrets_dir = root / "secrets"
+        write_key(secrets_dir, "enrollment", fleet)
+        if shadow_credential != "enrollment":
+            write_key(secrets_dir, shadow_credential, "d" * 32)
+    elif write_fleet:
         write_key(creds, "enrollment", fleet)
     subs = root / "subscriptions.toml"
     subs.write_text('[[subscriptions]]\ntarget = "shadow"\nrepo = "*"\n', encoding="utf-8")
@@ -142,9 +154,10 @@ def world(
         ignore=(),
         state_dir=root,
         schema="factory.orca-event/1",
-        credentials_dir=creds,
+        credentials_dir=None if fleet_in_secrets_dir else creds,
+        secrets_dir=secrets_dir,
         targets=(
-            Target("shadow", "https://hooks.example.com/shadow", "shadow"),
+            Target("shadow", "https://hooks.example.com/shadow", shadow_credential),
             Target("ops", "https://hooks.example.com/ops", "ops"),
         ),
         subscriptions_path=subs,
@@ -267,14 +280,18 @@ def test_secrets_are_returned_once_and_stored_hashed(
     state = (box.state / "enrollment" / "state.json").read_text(encoding="ascii")
     assert token not in state and delivery not in state
     assert hashlib.sha256(token.encode()).hexdigest() in state
-    secret = box.state / "secrets" / "team-a"
-    once = box.state / "enrollment" / "once" / "team-a"
+    secret = delivery_file(box)
     assert stat.S_IMODE(secret.stat().st_mode) == 0o600
-    assert stat.S_IMODE(once.stat().st_mode) == 0o600
     assert stat.S_IMODE(secret.parent.stat().st_mode) == 0o700
     assert load_credential(secret.parent, "team-a") == delivery
-    once_text = once.read_text(encoding="ascii")
-    assert delivery in once_text and token in once_text
+    assert not (box.state / "enrollment" / "once").exists()
+    assert not (box.state / "secrets" / "team-a").exists()
+    stored = "\n".join(
+        path.read_text(encoding="ascii")
+        for path in (box.state / "enrollment").rglob("*")
+        if path.is_file()
+    )
+    assert token not in stored and "management_token" not in stored
     listed = response_of(call(box.service, "GET", "/v1/subscriptions", token=token))
     assert listed[0] == 200
     assert "delivery_secret" not in listed[1] and "management_token" not in listed[1]
@@ -300,7 +317,7 @@ def test_secrets_are_returned_once_and_stored_hashed(
         )
     )
     assert confirmed[0] == 200 and confirmed[1]["status"] == "active"
-    assert not once.exists()
+    assert not (box.state / "enrollment" / "once").exists()
     again = response_of(register(box))
     assert again[0] == 409 and again[1].get("reason") == "already_active"
     assert "delivery_secret" not in again[1] and "management_token" not in again[1]
@@ -360,7 +377,7 @@ def test_unconfirmed_enrollment_expires(tmp_path: Path) -> None:
     box = world(tmp_path, ttl=60)
     _status, body = response_of(register(box))
     token = field(body, "management_token")
-    secret = box.state / "secrets" / "team-a"
+    secret = delivery_file(box)
     assert secret.is_file()
     box.clock.now += 61
     box.service.expire(box.clock.now)
@@ -426,7 +443,7 @@ def test_rotation_keeps_the_old_secret_until_confirm(tmp_path: Path) -> None:
     delivery = field(body, "delivery_secret")
     token = field(body, "management_token")
     _activate(box, token)
-    secret = box.state / "secrets" / "team-a"
+    secret = delivery_file(box)
     assert load_credential(secret.parent, "team-a") == delivery
     rotated = response_of(
         call(box.service, "POST", "/v1/rotate", {"target": "team-a"}, token=token)
@@ -466,7 +483,7 @@ def test_fleet_key_rotation_keeps_active_subscriptions(tmp_path: Path) -> None:
     delivery = field(body, "delivery_secret")
     token = field(body, "management_token")
     _activate(box, token)
-    secret = (box.state / "secrets" / "team-a").read_bytes()
+    secret = (delivery_file(box)).read_bytes()
     creds = box.config.credentials_dir
     assert creds is not None
     write_key(creds, "enrollment", NEW_FLEET)
@@ -474,8 +491,39 @@ def test_fleet_key_rotation_keeps_active_subscriptions(tmp_path: Path) -> None:
     assert response_of(register(box, name="team-b", token=NEW_FLEET))[0] == 201
     listed = response_of(call(box.service, "GET", "/v1/subscriptions", token=token))
     assert listed[0] == 200 and listed[1]["status"] == "active"
-    assert (box.state / "secrets" / "team-a").read_bytes() == secret
+    assert (delivery_file(box)).read_bytes() == secret
     assert delivery not in (box.state / "enrollment" / "state.json").read_text(encoding="ascii")
+    assert any(entry.target == "team-a" for entry in box.store.list())
+
+
+def test_register_leaves_credential_files_unchanged(tmp_path: Path) -> None:
+    box = world(tmp_path, fleet_in_secrets_dir=True, shadow_credential="door-key")
+    fleet_path = box.state / "secrets" / "enrollment"
+    door_path = box.state / "secrets" / "door-key"
+    fleet_bytes = fleet_path.read_bytes()
+    door_bytes = door_path.read_bytes()
+    fleet = response_of(register(box, name="enrollment"))
+    door = response_of(register(box, name="door-key"))
+    assert fleet[0] == 409 and fleet[1].get("reason") == "reserved_credential"
+    assert door[0] == 409 and door[1].get("reason") == "reserved_credential"
+    assert fleet_path.read_bytes() == fleet_bytes
+    assert door_path.read_bytes() == door_bytes
+    assert load_credential(fleet_path.parent, "enrollment") == FLEET
+    created = response_of(register(box))
+    assert created[0] == 201
+    assert delivery_file(box).is_file()
+    assert not (box.state / "secrets" / "team-a").exists()
+    assert fleet_path.read_bytes() == fleet_bytes
+
+
+def test_stop_ttl_keeps_infra_routes(tmp_path: Path) -> None:
+    box = world(tmp_path, stop_ttl=100)
+    _status, body = response_of(register(box))
+    _activate(box, field(body, "management_token"))
+    box.service.note_stop("shadow", box.clock.now)
+    box.service.expire(box.clock.now + 100)
+    assert any(entry.target == "shadow" and entry.repo == "*" for entry in box.store.list())
+    assert 'target = "shadow"' in box.subs.read_text(encoding="utf-8")
     assert any(entry.target == "team-a" for entry in box.store.list())
 
 
@@ -492,7 +540,7 @@ def test_stopped_target_is_removed_after_the_ttl(tmp_path: Path) -> None:
     box.service.expire(box.clock.now + 100)
     assert not any(entry.target == "team-a" for entry in box.store.list())
     assert any(entry.target == "shadow" for entry in box.store.list())
-    assert not (box.state / "secrets" / "team-a").exists()
+    assert not (delivery_file(box)).exists()
     box.service.flush_notices(box.clock.now + 100)
     assert box.ops.sent[0]["change"] == "removed"
     assert response_of(call(box.service, "GET", "/v1/subscriptions", token=token))[0] == 401

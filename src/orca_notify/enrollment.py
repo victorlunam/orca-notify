@@ -4,10 +4,10 @@ Off unless `enrollment_enabled` is set. Pending routes stay out of the subscript
 file until `confirm`. The fan-out loop is unchanged: it still only calls the store.
 
 A remote bot cannot read a file on this host. `register` and `rotate` therefore
-return secrets once in the response and also write them to a mode-0600 file under
-the state dir until confirm. The management token is stored only as a SHA-256.
-The delivery secret used for signing lives in a mode-0600 credential file.
-Audit lines and logs never include those values, the fleet key, or the test nonce.
+return secrets once in the HTTPS response. The management token is stored only as
+a SHA-256. The delivery secret used for signing lives in a mode-0600 file under
+`state_dir/enrollment/secrets/`, separate from any `secrets_dir`. Audit lines and
+logs never include those values, the fleet key, or the test nonce.
 """
 
 from __future__ import annotations
@@ -231,7 +231,7 @@ class EnrollmentService:
         self._dir = enrollment_dir(config)
         self._state_path = self._dir / "state.json"
         self._audit_path = self._dir / "audit.log"
-        self._secret_dir = Path(config.state_dir) / "secrets"
+        self._secret_dir = self._dir / "secrets"
         self._pending_dir = self._dir / "pending"
         self._once_dir = self._dir / "once"
         self._fanout: Fanout | None = None
@@ -352,9 +352,8 @@ class EnrollmentService:
             for name, stopped_at in list(self._stops.items()):
                 if now - stopped_at < self._config.enrollment_stop_ttl_seconds:
                     continue
-                if not self._has_routes(name):
-                    self._stops.pop(name, None)
-                    self._save_state()
+                # Infra targets keep Stage 1 behavior: STOP, no route deletion.
+                if name not in self._records:
                     continue
                 if self._retire(name, now):
                     self._audit("expire", "stopped_ttl", name, "local")
@@ -554,6 +553,10 @@ class EnrollmentService:
             return _error(400, "invalid", result="invalid", reason="bad_target")
         if any(target.name == name for target in self._config.targets):
             return _error(409, "conflict", result="conflict", reason="infra_target", target=name)
+        if self._credential_reserved(name):
+            return _error(
+                409, "conflict", result="conflict", reason="reserved_credential", target=name
+            )
         existing = self._records.get(name)
         if existing is not None and existing.status == "active":
             return _error(409, "conflict", result="conflict", reason="already_active", target=name)
@@ -570,7 +573,6 @@ class EnrollmentService:
         now = self._clock()
         try:
             _write_secret(self._secret_dir / name, delivery)
-            _write_once(self._once_dir / name, delivery, token)
         except OSError as exc:
             log.error("enrollment_secret_failed errno=%s", exc.errno)
             return _error(500, "unavailable", result="unavailable", target=name)
@@ -642,7 +644,6 @@ class EnrollmentService:
         now = self._clock()
         try:
             _write_secret(self._pending_dir / name, delivery)
-            _write_once(self._once_dir / name, delivery, None)
         except OSError as exc:
             log.error("enrollment_secret_failed errno=%s", exc.errno)
             return _error(500, "unavailable", result="unavailable", target=name)
@@ -871,6 +872,11 @@ class EnrollmentService:
             return False
         return hmac.compare_digest(presented, expected)
 
+    def _credential_reserved(self, name: str) -> bool:
+        if name == self._config.enrollment_credential:
+            return True
+        return any(target.credential == name for target in self._config.targets)
+
     def _discard_pending(self, name: str) -> None:
         self._records.pop(name, None)
         _unlink(self._secret_dir / name)
@@ -903,14 +909,6 @@ class EnrollmentService:
         if saved is None or saved.status == "active":
             self._queue_notice(name, "removed")
         return True
-
-    def _has_routes(self, name: str) -> bool:
-        if name in self._records:
-            return True
-        store = self._store
-        if store is None:
-            return False
-        return any(entry.target == name for entry in store.list())
 
     def _queue_notice(self, target: str, change: str) -> None:
         if change not in _CHANGES:
@@ -1564,14 +1562,6 @@ def _write_secret(path: Path, secret: str) -> None:
         raise OSError("secret format")
     _private_dir(path.parent)
     atomic_write(path, f"ORCA_NOTIFY_KEY={secret}\n")
-
-
-def _write_once(path: Path, delivery: str, token: str | None) -> None:
-    lines = [f"delivery_secret={delivery}\n"]
-    if token is not None:
-        lines.append(f"management_token={token}\n")
-    _private_dir(path.parent)
-    atomic_write(path, "".join(lines))
 
 
 def _unlink(path: Path) -> None:
