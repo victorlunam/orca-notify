@@ -130,6 +130,54 @@ def test_target_table_validation(tmp_path: Path) -> None:
             load_config(write(tmp_path, text), {})
 
 
+def test_enrollment_defaults_off_and_rejects_unsafe_listener(tmp_path: Path) -> None:
+    loaded = load_config(write(tmp_path, 'host = "build-vm-1"\n'), {})
+    assert loaded.enrollment_enabled is False
+    assert loaded.signature_header == "X-Orca-Signature"
+    state = tmp_path / "state"
+    subs = state / "subscriptions.toml"
+    good = "\n".join([
+        "enrollment_enabled = true",
+        "enrollment_allow_plaintext = true",
+        'enrollment_bind = "127.0.0.1"',
+        f'state_dir = "{state}"',
+        f'subscriptions_path = "{subs}"',
+        'signature_header = "X-Orca-Signature"',
+    ])
+    assert load_config(write(tmp_path, good), {}).enrollment_enabled is True
+    wildcard = "0.0.0." + "0"
+    bad = [
+        good + f'\nenrollment_bind = "{wildcard}"\n',
+        good + '\nwebhook_url = "https://hooks.example.com/webhook"\n',
+        "\n".join([
+            "enrollment_enabled = true",
+            'subscriptions_path = "/etc/orca-notify/subscriptions.toml"',
+            f'state_dir = "{state}"',
+        ]),
+        good + '\nenrollment_tls_cert = "/tmp/cert.pem"\n',
+        '[[targets]]\nname = "team-a"\nurl = "https://hooks.example.com/team-a"\n'
+        'credential = "team-a"\nauth = "nope"\n',
+    ]
+    for text in bad:
+        with pytest.raises(ConfigError):
+            load_config(write(tmp_path, text), {})
+
+
+def test_target_auth_defaults_to_bearer(tmp_path: Path) -> None:
+    text = "\n".join([
+        "[[targets]]",
+        'name = "team-a"',
+        'url = "https://hooks.example.com/team-a"',
+        'credential = "team-a"',
+        'auth = "hmac"',
+    ])
+    loaded = load_config(write(tmp_path, text), {})
+    assert loaded.targets[0].auth == "hmac"
+    assert loaded.targets[0].generation == 0
+    plain = "\n".join(line for line in text.splitlines() if not line.startswith("auth"))
+    assert load_config(write(tmp_path, plain), {}).targets[0].auth == "bearer"
+
+
 def test_named_credential_file(tmp_path: Path) -> None:
     directory = cred(tmp_path, f"ORCA_NOTIFY_KEY={GOOD_KEY}")
     assert load_credential(directory, "webhook") == GOOD_KEY

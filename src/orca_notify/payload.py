@@ -141,6 +141,39 @@ def build_stop_notice(*, host: str, schema: str, now: float, target: str) -> Pay
     return payload
 
 
+def build_subscription_notice(
+    *, host: str, schema: str, now: float, target: str, change: str
+) -> Payload:
+    """Operator notice after a subscription change. Not a subscriber event.
+
+    Same shape as the stop notice, plus `change` (`created`, `updated`, `removed`,
+    or `rotated`). No secrets.
+    """
+    safe_host = sanitize(host)
+    safe_target = sanitize(target)
+    safe_change = sanitize(change)
+    payload: Payload = {key: None for key in ALLOWED_KEYS}
+    payload.update(
+        {
+            "schema": sanitize(schema),
+            "event_id": compute_event_id(
+                safe_host,
+                "enrollment",
+                None,
+                "subscription_changed",
+                safe_target,
+                f"{safe_change}:{observed_at(now)}",
+            ),
+            "host": safe_host,
+            "event_kind": "subscription_changed",
+            "observedAt": observed_at(now),
+            "target": safe_target,
+            "change": safe_change,
+        }
+    )
+    return payload
+
+
 def is_allowed_payload(payload: object) -> bool:
     """Shape check used before sending anything restored from disk."""
     if not isinstance(payload, dict):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import shlex
@@ -20,9 +21,21 @@ DEFAULT_SCHEMA = "factory.orca-event/1"
 DEFAULT_STATE_DIR = Path("/var/lib/orca-notify")
 DEFAULT_POLL_INTERVAL = 5.0
 DEFAULT_GLOBAL_RATE_LIMIT = 200
+DEFAULT_ENROLLMENT_PORT = 8790
+DEFAULT_ENROLLMENT_BIND = "127.0.0.1"
+DEFAULT_ENROLLMENT_CREDENTIAL = "enrollment"
+DEFAULT_ENROLLMENT_TTL_SECONDS = 3600.0
+DEFAULT_ENROLLMENT_STOP_TTL_SECONDS = 7 * 24 * 3600.0
+DEFAULT_ENROLLMENT_RATE_LIMIT = 10
+DEFAULT_ENROLLMENT_RATE_WINDOW_SECONDS = 60.0
+DEFAULT_SIGNATURE_HEADER = "X-Orca-Signature"
 MIN_POLL_INTERVAL = 1.0
 MAX_POLL_INTERVAL = 300.0
 MAX_GLOBAL_RATE_LIMIT = 100_000
+MAX_ENROLLMENT_TTL_SECONDS = 30 * 24 * 3600.0
+MAX_STOP_TTL_SECONDS = 365 * 24 * 3600.0
+_HEADER_NAME_RE = re.compile(r"[A-Za-z0-9-]{1,64}")
+_AUTH_MODES = frozenset({"bearer", "hmac"})
 
 CREDENTIAL_NAME = "webhook"
 CREDENTIAL_VAR = "ORCA_NOTIFY_KEY"
@@ -44,9 +57,22 @@ _ALLOWED_TOML_KEYS = frozenset(
         "global_rate_limit",
         "ops_target",
         "secrets_dir",
+        "enrollment_enabled",
+        "enrollment_bind",
+        "enrollment_port",
+        "enrollment_tls_cert",
+        "enrollment_tls_key",
+        "enrollment_allow_plaintext",
+        "enrollment_credential",
+        "enrollment_ttl_seconds",
+        "enrollment_stop_ttl_seconds",
+        "enrollment_rate_limit",
+        "enrollment_rate_window_seconds",
+        "enrollment_notice_target",
+        "signature_header",
     }
 )
-_TARGET_KEYS = frozenset({"name", "url", "credential"})
+_TARGET_KEYS = frozenset({"name", "url", "credential", "auth"})
 
 
 class ConfigError(ValueError):
@@ -59,11 +85,18 @@ class CredentialError(RuntimeError):
 
 @dataclass(frozen=True)
 class Target:
-    """One delivery endpoint. `credential` is an id, never the secret itself."""
+    """One delivery endpoint. `credential` is an id, never the secret itself.
+
+    `auth` is `bearer` (Stage 1: `Authorization: Bearer`) or `hmac` (Stripe-style
+    signature). `generation` changes when an enrolled delivery secret is rotated
+    so a stopped target resumes. Config files do not set `generation`.
+    """
 
     name: str
     url: str
     credential: str
+    auth: str = "bearer"
+    generation: int = 0
 
 
 @dataclass(frozen=True)
@@ -83,6 +116,20 @@ class Config:
     # Unset: read $CREDENTIALS_DIRECTORY (systemd LoadCredential). Set: same file format
     # from this directory, so a later writer can drop per-target files under the state dir.
     secrets_dir: Path | None = None
+    # Enrollment listener. Off by default: the daemon then behaves as Stage 1.
+    enrollment_enabled: bool = False
+    enrollment_bind: str = DEFAULT_ENROLLMENT_BIND
+    enrollment_port: int = DEFAULT_ENROLLMENT_PORT
+    enrollment_tls_cert: Path | None = None
+    enrollment_tls_key: Path | None = None
+    enrollment_allow_plaintext: bool = False
+    enrollment_credential: str = DEFAULT_ENROLLMENT_CREDENTIAL
+    enrollment_ttl_seconds: float = DEFAULT_ENROLLMENT_TTL_SECONDS
+    enrollment_stop_ttl_seconds: float = DEFAULT_ENROLLMENT_STOP_TTL_SECONDS
+    enrollment_rate_limit: int = DEFAULT_ENROLLMENT_RATE_LIMIT
+    enrollment_rate_window_seconds: float = DEFAULT_ENROLLMENT_RATE_WINDOW_SECONDS
+    enrollment_notice_target: str | None = None
+    signature_header: str = DEFAULT_SIGNATURE_HEADER
 
 
 def validate_webhook_url(url: object) -> str:
@@ -178,8 +225,79 @@ def _parse_targets(value: object) -> tuple[Target, ...]:
         credential = _parse_target_name(
             f"targets[{index}].credential", raw.get("credential")
         )
-        targets.append(Target(name=name, url=url, credential=credential))
+        auth_raw = raw.get("auth", "bearer")
+        if not isinstance(auth_raw, str) or auth_raw not in _AUTH_MODES:
+            raise ConfigError(f"targets[{index}].auth must be bearer or hmac")
+        targets.append(Target(name=name, url=url, credential=credential, auth=auth_raw))
     return tuple(targets)
+
+
+def _parse_bool(name: str, value: object) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigError(f"{name} must be a boolean")
+    return value
+
+
+def _parse_port(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError("enrollment_port must be an integer")
+    if not 0 <= value <= 65535:
+        raise ConfigError("enrollment_port must be between 0 and 65535")
+    return value
+
+
+def _parse_bind(value: object) -> str:
+    text = _parse_str("enrollment_bind", value)
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError as exc:
+        raise ConfigError("enrollment_bind must be one interface IP address") from exc
+    if addr.is_unspecified:
+        raise ConfigError("enrollment_bind must be one interface IP address")
+    return text
+
+
+def _parse_bounded(name: str, value: object, *, upper: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ConfigError(f"{name} must be a number")
+    number = float(value)
+    if not 1 <= number <= upper:
+        raise ConfigError(f"{name} is out of range")
+    return number
+
+
+def _parse_rate(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError("enrollment_rate_limit must be an integer")
+    if not 1 <= value <= MAX_GLOBAL_RATE_LIMIT:
+        raise ConfigError("enrollment_rate_limit must be between 1 and 100000")
+    return value
+
+
+def _parse_header(value: object) -> str:
+    if not isinstance(value, str) or not _HEADER_NAME_RE.fullmatch(value):
+        raise ConfigError("signature_header must be a short token")
+    return value
+
+
+def _optional_path(name: str, value: object) -> Path | None:
+    if value is None:
+        return None
+    return Path(_parse_str(name, value))
+
+
+def quiet_targets(config: Config, *, notice: str | None = None) -> frozenset[str]:
+    """Targets that may have no subscriptions without a warning.
+
+    The notice target is included only while enrollment is on, so a config that
+    leaves enrollment off keeps the Stage 1 warning set.
+    """
+    names: set[str] = set()
+    if config.ops_target:
+        names.add(config.ops_target)
+    if config.enrollment_enabled and notice:
+        names.add(notice)
+    return frozenset(names)
 
 
 def _parse_str(name: str, value: object) -> str:
@@ -243,10 +361,22 @@ def _config_from_data(data: Mapping[str, object], env: Mapping[str, str]) -> Con
         raise ConfigError("ops_target does not match a target")
     secrets_raw = data.get("secrets_dir")
     secrets_dir = None if secrets_raw is None else Path(_parse_str("secrets_dir", secrets_raw))
-
-    list_raw: object = env.get("ORCA_LIST_CMD") or data.get("list_cmd", DEFAULT_LIST_CMD)
-    host_raw: object = env.get("ORCA_HOST") or data.get("host", socket.gethostname())
-
+    enrollment_enabled = _parse_bool(
+        "enrollment_enabled", data.get("enrollment_enabled", False)
+    )
+    notice_raw = data.get("enrollment_notice_target")
+    notice_target = (
+        None
+        if notice_raw is None
+        else _parse_target_name("enrollment_notice_target", notice_raw)
+    )
+    tls_cert = _optional_path("enrollment_tls_cert", data.get("enrollment_tls_cert"))
+    tls_key = _optional_path("enrollment_tls_key", data.get("enrollment_tls_key"))
+    if (tls_cert is None) != (tls_key is None):
+        raise ConfigError("enrollment_tls_cert and enrollment_tls_key must both be set")
+    allow_plaintext = _parse_bool(
+        "enrollment_allow_plaintext", data.get("enrollment_allow_plaintext", False)
+    )
     state_raw: object
     if env.get("ORCA_NOTIFY_STATE_DIR"):
         state_raw = env["ORCA_NOTIFY_STATE_DIR"]
@@ -254,7 +384,22 @@ def _config_from_data(data: Mapping[str, object], env: Mapping[str, str]) -> Con
         state_raw = env["STATE_DIRECTORY"].split(":")[0]
     else:
         state_raw = data.get("state_dir", str(DEFAULT_STATE_DIR))
+    state_dir = Path(_parse_str("state_dir", state_raw))
+    subscriptions_path = Path(
+        _parse_str(
+            "subscriptions_path",
+            data.get("subscriptions_path", str(DEFAULT_SUBSCRIPTIONS_PATH)),
+        )
+    )
+    if enrollment_enabled and webhook_url is not None:
+        raise ConfigError("set enrollment_enabled or webhook_url, not both")
+    if enrollment_enabled and not _is_inside(subscriptions_path, state_dir):
+        raise ConfigError(
+            "subscriptions_path must be inside state_dir when enrollment is enabled"
+        )
 
+    list_raw: object = env.get("ORCA_LIST_CMD") or data.get("list_cmd", DEFAULT_LIST_CMD)
+    host_raw: object = env.get("ORCA_HOST") or data.get("host", socket.gethostname())
     creds = env.get("CREDENTIALS_DIRECTORY")
     return Config(
         webhook_url=webhook_url,
@@ -264,22 +409,55 @@ def _config_from_data(data: Mapping[str, object], env: Mapping[str, str]) -> Con
             data.get("poll_interval_seconds", DEFAULT_POLL_INTERVAL)
         ),
         ignore=_parse_ignore(data.get("ignore", [])),
-        state_dir=Path(_parse_str("state_dir", state_raw)),
+        state_dir=state_dir,
         schema=_parse_str("schema", data.get("schema", DEFAULT_SCHEMA)),
         credentials_dir=Path(creds) if creds else None,
         targets=targets,
-        subscriptions_path=Path(
-            _parse_str(
-                "subscriptions_path",
-                data.get("subscriptions_path", str(DEFAULT_SUBSCRIPTIONS_PATH)),
-            )
-        ),
+        subscriptions_path=subscriptions_path,
         global_rate_limit=_parse_global_limit(
             data.get("global_rate_limit", DEFAULT_GLOBAL_RATE_LIMIT)
         ),
         ops_target=ops_target,
         secrets_dir=secrets_dir,
+        enrollment_enabled=enrollment_enabled,
+        enrollment_bind=_parse_bind(data.get("enrollment_bind", DEFAULT_ENROLLMENT_BIND)),
+        enrollment_port=_parse_port(data.get("enrollment_port", DEFAULT_ENROLLMENT_PORT)),
+        enrollment_tls_cert=tls_cert,
+        enrollment_tls_key=tls_key,
+        enrollment_allow_plaintext=allow_plaintext,
+        enrollment_credential=_parse_target_name(
+            "enrollment_credential",
+            data.get("enrollment_credential", DEFAULT_ENROLLMENT_CREDENTIAL),
+        ),
+        enrollment_ttl_seconds=_parse_bounded(
+            "enrollment_ttl_seconds",
+            data.get("enrollment_ttl_seconds", DEFAULT_ENROLLMENT_TTL_SECONDS),
+            upper=MAX_ENROLLMENT_TTL_SECONDS,
+        ),
+        enrollment_stop_ttl_seconds=_parse_bounded(
+            "enrollment_stop_ttl_seconds",
+            data.get("enrollment_stop_ttl_seconds", DEFAULT_ENROLLMENT_STOP_TTL_SECONDS),
+            upper=MAX_STOP_TTL_SECONDS,
+        ),
+        enrollment_rate_limit=_parse_rate(
+            data.get("enrollment_rate_limit", DEFAULT_ENROLLMENT_RATE_LIMIT)
+        ),
+        enrollment_rate_window_seconds=_parse_bounded(
+            "enrollment_rate_window_seconds",
+            data.get("enrollment_rate_window_seconds", DEFAULT_ENROLLMENT_RATE_WINDOW_SECONDS),
+            upper=MAX_ENROLLMENT_TTL_SECONDS,
+        ),
+        enrollment_notice_target=notice_target,
+        signature_header=_parse_header(data.get("signature_header", DEFAULT_SIGNATURE_HEADER)),
     )
+
+
+def _is_inside(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+    except ValueError:
+        return False
+    return True
 
 
 def _has_posix_acl(fd: int) -> bool:

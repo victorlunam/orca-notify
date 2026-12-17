@@ -1,4 +1,4 @@
-"""CLI: `python -m orca_notify [run|selftest]`."""
+"""CLI: `python -m orca_notify [run|selftest|subscriptions list]`."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from orca_notify.config import (
     load_config,
 )
 from orca_notify.daemon import Daemon
+from orca_notify.enrollment import subscription_report
 from orca_notify.outbox import Deliver, Delivery
 from orca_notify.payload import Payload
 from orca_notify.secrets import SecretSource, open_secret_source
@@ -34,7 +35,10 @@ log = logging.getLogger("orca_notify")
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="orca-notify", description=__doc__)
-    parser.add_argument("command", nargs="?", default="run", choices=["run", "selftest"])
+    parser.add_argument(
+        "command", nargs="?", default="run", choices=["run", "selftest", "subscriptions"]
+    )
+    parser.add_argument("action", nargs="?", default=None, choices=["list"])
     parser.add_argument("--config", type=Path, default=None, help="path to config.toml")
     parser.add_argument("--state-dir", type=Path, default=None, help="override state directory")
     parser.add_argument("--once", action="store_true", help="run a single poll cycle and exit")
@@ -74,7 +78,12 @@ def _build_target_delivers(
             delivers[target.name] = _print_payload
             continue
         try:
-            delivers[target.name] = WebhookSender(target.url, source.load_secret(target.credential))
+            delivers[target.name] = WebhookSender(
+                target.url,
+                source.load_secret(target.credential),
+                auth=target.auth,
+                signature_header=config.signature_header,
+            )
         except CredentialError as exc:
             log.error("target_credential name=%s %s action=target_disabled", target.name, exc)
             delivers[target.name] = None
@@ -122,14 +131,40 @@ def selftest(config: Config) -> int:
         subs_ok = _print_subscriptions(config)
         fanout_ok = creds_ready and cred_ok and subs_ok
         print(f"fanout: {'ok' if fanout_ok else 'not_checked' if not creds_ready else 'fail'}")
+    elif config.enrollment_enabled:
+        print("webhook_url: not_used")
     else:
         print(f"webhook_url: {'ok' if config.webhook_url else 'missing'}")
         _print_legacy_credential(config, source)
+    enrollment_ok = _print_enrollment(config, source)
     ok = result.mismatches == 0
     print(f"result: {'ok' if ok else 'fail'}")
     if config.targets and creds_ready and not fanout_ok:
         return 1
+    if config.enrollment_enabled and not enrollment_ok:
+        return 1
     return 0 if ok else 1
+
+
+def _print_enrollment(config: Config, source: SecretSource) -> bool:
+    if not config.enrollment_enabled:
+        print("enrollment: disabled")
+        return True
+    print("enrollment: enabled")
+    try:
+        source.load_secret(config.enrollment_credential)
+    except CredentialError as exc:
+        print(f"enrollment_credential: {str(exc).split()[0]}")
+        return False
+    print("enrollment_credential: ok")
+    if config.enrollment_tls_cert is None and not config.enrollment_allow_plaintext:
+        print("enrollment_tls: required")
+        return False
+    if config.enrollment_tls_cert is None:
+        print("enrollment_tls: plaintext")
+        return True
+    print("enrollment_tls: configured")
+    return True
 
 
 def _print_legacy_credential(config: Config, source: SecretSource) -> None:
@@ -170,6 +205,16 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as exc:
         log.error("config_error %s", exc)
         return 2
+    if args.command == "subscriptions":
+        if args.action != "list":
+            log.error("usage: orca-notify subscriptions list")
+            return 2
+        text, code = subscription_report(config)
+        sys.stdout.write(text)
+        return code
+    if args.action is not None:
+        log.error("usage: orca-notify subscriptions list")
+        return 2
     if args.command == "selftest":
         return selftest(config)
 
@@ -181,7 +226,7 @@ def main(argv: list[str] | None = None) -> int:
 
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
-    if config.targets:
+    if config.targets or config.enrollment_enabled:
         config_path = args.config
         if config_path is None and DEFAULT_CONFIG_PATH.is_file():
             config_path = DEFAULT_CONFIG_PATH

@@ -14,7 +14,7 @@ import pytest
 
 from orca_notify.config import ConfigError
 from orca_notify.outbox import Delivery
-from orca_notify.sender import WebhookSender, classify, make_opener
+from orca_notify.sender import WebhookSender, classify, delivery_signature, encode, make_opener
 
 URL = "https://hooks.example.com/webhook"
 KEY = "test-key-0123456789abcdef"
@@ -51,6 +51,25 @@ def sender(handler: FakeHTTPS) -> WebhookSender:
 
 
 PAYLOAD: dict[str, object] = {"event_id": "0123456789abcdef", "event_kind": "finished"}
+
+
+def test_hmac_signs_raw_body_and_omits_bearer() -> None:
+    handler = FakeHTTPS(200)
+    signed = WebhookSender(
+        URL,
+        KEY,
+        auth="hmac",
+        signature_header="X-Orca-Signature",
+        clock=lambda: 1_700_000_000.0,
+        opener=make_opener(handler),
+    )
+    assert signed(PAYLOAD) is Delivery.DELIVERED
+    req = handler.requests[0]
+    assert isinstance(req.data, bytes)
+    body = req.data
+    assert body == encode(PAYLOAD)
+    assert req.headers["X-Orca-Signature"] == delivery_signature(KEY, body, 1_700_000_000)
+    assert "Authorization" not in req.headers
 
 
 def test_success_sends_bearer_json_post_with_timeout() -> None:

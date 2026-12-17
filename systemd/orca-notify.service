@@ -27,6 +27,9 @@ LoadCredential=webhook:/etc/orca-notify/webhook.env
 # lines to orca-notify.service.d/credentials.conf, for example:
 #   LoadCredential=team-a:/etc/orca-notify/credentials/team-a
 #   LoadCredential=ops:/etc/orca-notify/credentials/ops
+# Optional fleet enrollment key (same file format). Leave this commented until
+# enrollment_enabled is set. The daemon re-reads it on every register:
+#   LoadCredential=enrollment:/etc/orca-notify/credentials/enrollment
 
 StateDirectory=orca-notify
 StateDirectoryMode=0700

@@ -79,6 +79,27 @@ class SubscriptionStore(Protocol):
         """
 
 
+def render_document(entries: Sequence[Subscription]) -> str:
+    """Canonical TOML for `encode_document`. An empty route list is `subscriptions = []`."""
+    if not entries:
+        return "subscriptions = []\n"
+    lines: list[str] = []
+    for entry in entries:
+        lines.append("[[subscriptions]]")
+        lines.append(f"target = {_toml_string(entry.target)}")
+        if entry.repo is not None:
+            lines.append(f"repo = {_toml_string(entry.repo)}")
+        if entry.workspace is not None:
+            lines.append(f"workspace = {_toml_string(entry.workspace)}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _toml_string(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
 def encode_document(entries: Sequence[Subscription]) -> dict[str, object]:
     """Encode entries as the stable document a writer can persist and `validate` again."""
     rows: list[dict[str, str]] = []

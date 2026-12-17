@@ -29,6 +29,23 @@ ignore = []
 # name = "team-a"
 # url = "https://hooks.example.com/team-a"
 # credential = "team-a"
+# auth = "bearer"
+#
+# --- Optional enrollment. Off unless enrollment_enabled = true. ---
+# Do not set webhook_url in the same file. subscriptions_path must sit inside
+# state_dir (the service cannot write /etc). Bind one interface address — the
+# tailnet address in production — and set both TLS files. Plaintext is for tests.
+# enrollment_enabled = false
+# enrollment_bind = "127.0.0.1"
+# enrollment_port = 8790
+# enrollment_tls_cert = "/etc/orca-notify/enrollment.crt"
+# enrollment_tls_key = "/etc/orca-notify/enrollment.key"
+# enrollment_credential = "enrollment"
+# enrollment_notice_target = "ops"
+# enrollment_ttl_seconds = 3600
+# enrollment_stop_ttl_seconds = 604800
+# enrollment_rate_limit = 10
+# signature_header = "X-Orca-Signature"
 #
 # [[targets]]
 # name = "ops"

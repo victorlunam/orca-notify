@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import threading
@@ -10,7 +11,18 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 
-from orca_notify.config import Config, ConfigError, config_from_bytes
+from orca_notify.config import (
+    Config,
+    ConfigError,
+    CredentialError,
+    config_from_bytes,
+    quiet_targets,
+)
+from orca_notify.enrollment import (
+    EnrollmentServer,
+    EnrollmentService,
+    peek_active_names,
+)
 from orca_notify.fanout import Fanout
 from orca_notify.outbox import (
     HEARTBEAT_SECONDS,
@@ -60,13 +72,18 @@ class Daemon:
         self._config_digest: str | None = None
         self._restart_logged: dict[str, object] = {}
         self._subscriptions: SubscriptionStore | None = None
+        self._enrollment: EnrollmentService | None = None
+        self._listener: EnrollmentServer | None = None
         now = clock()
-        if config.targets:
-            quiet = frozenset({config.ops_target}) if config.ops_target else frozenset()
+        if config.targets or config.enrollment_enabled:
+            names = frozenset(target.name for target in config.targets)
+            if config.enrollment_enabled:
+                names = names | peek_active_names(config)
+            notice = config.enrollment_notice_target if config.enrollment_enabled else None
             store = subscription_store or FileSubscriptionStore(
                 config.subscriptions_path,
-                frozenset(target.name for target in config.targets),
-                quiet=quiet,
+                names,
+                quiet=quiet_targets(config, notice=notice),
             )
             self._subscriptions = store
             if config_path is not None:
@@ -77,6 +94,10 @@ class Daemon:
             self._fanout = Fanout(config, target_delivers or {}, store)
             restored = self._fanout.restore(now)
             self.outbox = None
+            if config.enrollment_enabled:
+                self._enrollment = EnrollmentService(config, clock=clock)
+                self._enrollment.attach(self._fanout, store, target_delivers or {})
+                self._enrollment.reconcile(now)
         else:
             self.outbox = Outbox(host=config.host, schema=config.schema)
             restored = load_state(self._state_path, self.outbox, now)
@@ -137,16 +158,27 @@ class Daemon:
                 log.error("source_unavailable failed_polls=%d", self._failed_polls)
                 self.save(now)
                 return EXIT_SOURCE_UNAVAILABLE
-        self._reload_targets(now)
-        fanout.begin_cycle()
-        for event in self.detector.observe(result, int(now * 1000)):
-            payload = build_event_payload(
-                event, host=self._config.host, schema=self._config.schema, now=now
-            )
-            fanout.route(payload, now)
-        fanout.drain(now)
-        self.save(now)
+        with self._gate():
+            self._reload_targets(now)
+            fanout.begin_cycle()
+            for event in self.detector.observe(result, int(now * 1000)):
+                payload = build_event_payload(
+                    event, host=self._config.host, schema=self._config.schema, now=now
+                )
+                fanout.route(payload, now)
+            fanout.drain(now)
+            if self._enrollment is not None:
+                self._enrollment.expire(now)
+            self.save(now)
+        if self._enrollment is not None:
+            self._enrollment.flush_notices(now)
         return None
+
+    def _gate(self) -> contextlib.AbstractContextManager[object]:
+        enrollment = self._enrollment
+        if enrollment is None:
+            return contextlib.nullcontext()
+        return enrollment.gate()
 
     def _reload_targets(self, now: float) -> None:
         path = self._config_path
@@ -169,23 +201,36 @@ class Daemon:
             self._config_digest = digest
             return
         self._config_digest = digest
-        if not fresh.targets:
+        if not fresh.targets and self._enrollment is None:
             log.error("restart_required field=targets")
             return
         self._log_restart_required(fresh)
+        enrollment = self._enrollment
+        infra = factory(fresh)
+        targets = fresh.targets
+        delivers: Mapping[str, Deliver | None] = infra
+        if enrollment is not None:
+            enrollment.observe(fresh)
+            enrollment.set_infra(infra)
+            targets = enrollment.targets_for(fresh.targets)
+            delivers = enrollment.delivers_for(infra)
         merged = replace(
             self._config,
-            targets=fresh.targets,
+            targets=targets,
             ops_target=fresh.ops_target,
             global_rate_limit=fresh.global_rate_limit,
         )
-        fanout.apply_live(merged, factory(fresh), now)
-        self._config = merged
+        fanout.apply_live(merged, delivers, now)
+        self._config = replace(merged, targets=fresh.targets)
         names = frozenset(target.name for target in fresh.targets)
+        if enrollment is not None:
+            names = names | enrollment.active_names()
         subscriptions = self._subscriptions
         if isinstance(subscriptions, FileSubscriptionStore):
-            subscriptions.quiet = (
-                frozenset({fresh.ops_target}) if fresh.ops_target else frozenset()
+            notice = fresh.enrollment_notice_target if enrollment is not None else None
+            subscriptions.quiet = quiet_targets(
+                replace(self._config, enrollment_enabled=enrollment is not None),
+                notice=notice,
             )
         if subscriptions is not None:
             subscriptions.set_targets(names)
@@ -210,6 +255,39 @@ class Daemon:
             ("schema", current.schema, fresh.schema),
             ("secrets_dir", current.secrets_dir, fresh.secrets_dir),
             ("subscriptions_path", current.subscriptions_path, fresh.subscriptions_path),
+            ("enrollment_enabled", current.enrollment_enabled, fresh.enrollment_enabled),
+            ("enrollment_bind", current.enrollment_bind, fresh.enrollment_bind),
+            ("enrollment_port", current.enrollment_port, fresh.enrollment_port),
+            ("enrollment_tls_cert", current.enrollment_tls_cert, fresh.enrollment_tls_cert),
+            ("enrollment_tls_key", current.enrollment_tls_key, fresh.enrollment_tls_key),
+            (
+                "enrollment_allow_plaintext",
+                current.enrollment_allow_plaintext,
+                fresh.enrollment_allow_plaintext,
+            ),
+            ("enrollment_credential", current.enrollment_credential, fresh.enrollment_credential),
+            (
+                "enrollment_ttl_seconds",
+                current.enrollment_ttl_seconds,
+                fresh.enrollment_ttl_seconds,
+            ),
+            (
+                "enrollment_stop_ttl_seconds",
+                current.enrollment_stop_ttl_seconds,
+                fresh.enrollment_stop_ttl_seconds,
+            ),
+            ("enrollment_rate_limit", current.enrollment_rate_limit, fresh.enrollment_rate_limit),
+            (
+                "enrollment_rate_window_seconds",
+                current.enrollment_rate_window_seconds,
+                fresh.enrollment_rate_window_seconds,
+            ),
+            (
+                "enrollment_notice_target",
+                current.enrollment_notice_target,
+                fresh.enrollment_notice_target,
+            ),
+            ("signature_header", current.signature_header, fresh.signature_header),
         )
         for name, before, after in checks:
             if before == after:
@@ -241,10 +319,40 @@ class Daemon:
             log.error("state_write_failed errno=%s", exc.errno)
 
     def run(self, stop: threading.Event, *, once: bool = False) -> int:
-        while True:
-            code = self.tick()
-            if code is not None:
-                return code
-            if once or stop.wait(self._config.poll_interval_seconds):
-                self.save(self._clock())
-                return 0
+        self._start_enrollment()
+        try:
+            while True:
+                code = self.tick()
+                if code is not None:
+                    return code
+                if once or stop.wait(self._config.poll_interval_seconds):
+                    self.save(self._clock())
+                    return 0
+        finally:
+            self._stop_enrollment()
+
+    def _start_enrollment(self) -> None:
+        service = self._enrollment
+        if service is None or service.blocked:
+            return
+        try:
+            service.load_fleet_key()
+        except CredentialError as exc:
+            log.error("enrollment_not_started reason=%s", str(exc).split()[0])
+            return
+        config = self._config
+        if config.enrollment_tls_cert is None and not config.enrollment_allow_plaintext:
+            log.error("enrollment_not_started reason=tls_required")
+            return
+        try:
+            self._listener = EnrollmentServer(service, config)
+            self._listener.start()
+        except OSError as exc:
+            log.error("enrollment_not_started errno=%s", exc.errno)
+            self._listener = None
+
+    def _stop_enrollment(self) -> None:
+        listener = self._listener
+        self._listener = None
+        if listener is not None:
+            listener.close()
