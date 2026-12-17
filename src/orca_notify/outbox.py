@@ -15,6 +15,24 @@ from pathlib import Path
 
 from orca_notify.payload import Payload, build_burst_payload, is_allowed_payload
 
+
+class GlobalBudget:
+    """Rolling hourly ceiling shared by every target. The single-webhook path does not use it."""
+
+    def __init__(self, limit: int, send_times: list[float] | None = None) -> None:
+        self.limit = limit
+        self.send_times: list[float] = list(send_times or [])
+
+    def expire(self, now: float) -> None:
+        self.send_times = [t for t in self.send_times if now - t < RATE_WINDOW_SECONDS]
+
+    def allow(self, now: float) -> bool:
+        self.expire(now)
+        return len(self.send_times) < self.limit
+
+    def record(self, now: float) -> None:
+        self.send_times.append(now)
+
 log = logging.getLogger("orca_notify.outbox")
 
 MAX_ITEMS = 50
@@ -23,6 +41,7 @@ DEDUP_TTL_SECONDS = 24 * 3600
 RATE_LIMIT = 30
 RATE_WINDOW_SECONDS = 3600
 BURST_WINDOW_SECONDS = 5 * 60
+HEARTBEAT_SECONDS = 300.0
 BACKOFF_SECONDS = (2.0, 10.0, 60.0)
 MAX_TIMEOUT_RETRIES = 1
 STATE_VERSION = 1
@@ -63,8 +82,13 @@ class Outbox:
     send_times: list[float] = field(default_factory=list)
     burst_count: int = 0
     burst_kinds: list[str] = field(default_factory=list)
+    burst_repos: list[str] = field(default_factory=list)
     last_burst_at: float | None = None
     jitter: Callable[[float], float] = default_jitter
+    # Fan-out only. Left unset, drain matches the single-webhook path.
+    track_repos: bool = False
+    budget: GlobalBudget | None = None
+    target_name: str | None = None
 
     def enqueue(self, payload: Payload, now: float) -> bool:
         event_id = str(payload["event_id"])
@@ -94,42 +118,73 @@ class Outbox:
     def drain(self, deliver: Deliver | None, now: float) -> bool:
         """Send what is due. Returns False if the receiver told us to stop sending."""
         self.expire(now)
+        if self.budget is not None:
+            self.budget.expire(now)
         if not self._send_pass(deliver, now):
             return False
         if self.burst_count and (
             self.last_burst_at is None or now - self.last_burst_at >= BURST_WINDOW_SECONDS
         ):
+            count = self.burst_count
+            repo_n = len(self.burst_repos)
             burst = build_burst_payload(
-                self.burst_count,
+                count,
                 self.burst_kinds,
                 host=self.host,
                 schema=self.schema,
                 now=now,
                 window=int(now // BURST_WINDOW_SECONDS),
+                repos=list(self.burst_repos) if self.track_repos else None,
+                burst_key=f"burst:{self.target_name}" if self.target_name else "burst",
             )
-            log.warning("rate_cap_burst count=%d", self.burst_count)
-            self.burst_count, self.burst_kinds, self.last_burst_at = 0, [], now
+            if self.target_name:
+                log.warning(
+                    "rate_cap_burst target=%s count=%d repos=%d",
+                    self.target_name,
+                    count,
+                    repo_n,
+                )
+            else:
+                log.warning("rate_cap_burst count=%d", count)
+            self.burst_count, self.burst_kinds, self.burst_repos = 0, [], []
+            self.last_burst_at = now
             self.items.append(
                 OutboxItem(event_id=str(burst["event_id"]), payload=burst, created_at=now)
             )
             return self._send_pass(deliver, now)
         return True
 
+    def _collapse(self, item: OutboxItem) -> None:
+        self.items.remove(item)
+        self.burst_count += 1
+        kind = str(item.payload.get("event_kind"))
+        if kind not in self.burst_kinds:
+            self.burst_kinds.append(kind)
+        if not self.track_repos:
+            return
+        repo = item.payload.get("repo")
+        label = repo if isinstance(repo, str) and repo else "-"
+        if label not in self.burst_repos:
+            self.burst_repos.append(label)
+
+    def _over_cap(self, now: float) -> bool:
+        if self.capacity() <= 0:
+            return True
+        return self.budget is not None and not self.budget.allow(now)
+
     def _send_pass(self, deliver: Deliver | None, now: float) -> bool:
         for item in list(self.items):
             if item.next_attempt_at > now:
                 continue
             is_burst = item.payload.get("event_kind") == "burst"
-            if not is_burst and self.capacity() <= 0:
-                self.items.remove(item)
-                self.burst_count += 1
-                kind = str(item.payload.get("event_kind"))
-                if kind not in self.burst_kinds:
-                    self.burst_kinds.append(kind)
+            if not is_burst and self._over_cap(now):
+                self._collapse(item)
                 continue
             if deliver is None:
                 continue
             self.send_times.append(now)
+            if self.budget is not None:
+                self.budget.record(now)
             result = deliver(item.payload)
             if result is Delivery.DELIVERED:
                 self.items.remove(item)
@@ -173,6 +228,7 @@ def state_to_json(outbox: Outbox, confirmed: dict[str, str], now: float) -> str:
             "count": outbox.burst_count,
             "kinds": outbox.burst_kinds,
             "last_at": outbox.last_burst_at,
+            **({"repos": list(outbox.burst_repos)} if outbox.burst_repos else {}),
         },
     }
     return json.dumps(doc, sort_keys=True, separators=(",", ":"))
@@ -248,6 +304,9 @@ def load_state(path: Path, outbox: Outbox, now: float) -> dict[str, str] | None:
         outbox.burst_count = count if isinstance(count, int) and count > 0 else 0
         outbox.burst_kinds = [str(k) for k in kinds] if isinstance(kinds, list) else []
         outbox.last_burst_at = _num(burst.get("last_at"))
+        repos = burst.get("repos")
+        if isinstance(repos, list):
+            outbox.burst_repos = [str(item) for item in repos if isinstance(item, str)]
     _restore_items(outbox, doc.get("outbox"))
     outbox.expire(now)
 

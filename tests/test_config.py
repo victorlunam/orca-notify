@@ -35,6 +35,11 @@ def test_defaults_without_file(monkeypatch: pytest.MonkeyPatch) -> None:
     assert c.ignore == ()
     assert c.webhook_url is None
     assert c.schema == "factory.orca-event/1"
+    assert c.targets == ()
+    assert c.global_rate_limit == 200
+    assert c.ops_target is None
+    assert c.secrets_dir is None
+    assert c.subscriptions_path == cfg.DEFAULT_SUBSCRIPTIONS_PATH
     assert c.host
     assert c.state_dir == Path("/var/lib/orca-notify")
 
@@ -87,6 +92,52 @@ def test_toml_and_env_overrides(tmp_path: Path) -> None:
 def test_invalid_config_rejected(tmp_path: Path, text: str) -> None:
     with pytest.raises(ConfigError):
         load_config(write(tmp_path, text), {})
+
+
+def test_targets_and_webhook_together_are_rejected(tmp_path: Path) -> None:
+    text = "\n".join([
+        'webhook_url = "https://hooks.example.com/webhook"',
+        "[[targets]]",
+        'name = "team-a"',
+        'url = "https://hooks.example.com/team-a"',
+        'credential = "team-a"',
+    ])
+    with pytest.raises(ConfigError, match="not both"):
+        load_config(write(tmp_path, text), {})
+
+
+def test_target_table_validation(tmp_path: Path) -> None:
+    good = "\n".join([
+        'ops_target = "team-a"',
+        "[[targets]]",
+        'name = "team-a"',
+        'url = "https://hooks.example.com/team-a"',
+        'credential = "team-a"',
+    ])
+    loaded = load_config(write(tmp_path, good), {})
+    assert loaded.webhook_url is None
+    assert loaded.targets[0].credential == "team-a"
+    assert loaded.ops_target == "team-a"
+    bad = [
+        good.replace('name = "team-a"', 'name = "Team"', 1),
+        good.replace('credential = "team-a"', 'credential = "nope/x"', 1),
+        good.replace("https://hooks", "http://hooks", 1),
+        good + '\ntoken = "abc"\n',
+        good.replace('ops_target = "team-a"', 'ops_target = "missing"'),
+    ]
+    for text in bad:
+        with pytest.raises(ConfigError):
+            load_config(write(tmp_path, text), {})
+
+
+def test_named_credential_file(tmp_path: Path) -> None:
+    directory = cred(tmp_path, f"ORCA_NOTIFY_KEY={GOOD_KEY}")
+    assert load_credential(directory, "webhook") == GOOD_KEY
+    (directory / "team-a").write_text(f"ORCA_NOTIFY_KEY={GOOD_KEY}\n")
+    os.chmod(directory / "team-a", 0o600)
+    assert load_credential(directory, "team-a") == GOOD_KEY
+    with pytest.raises(CredentialError, match="name"):
+        load_credential(directory, "../webhook")
 
 
 def test_missing_explicit_config_file() -> None:

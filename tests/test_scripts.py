@@ -31,6 +31,7 @@ INSTALL_FLAGS = (
     "--orca-address",
     "--pair",
     "--key-file",
+    "--target-key",
     "--keep-config",
     "--no-start",
 )
@@ -104,6 +105,13 @@ def test_dot_only_tag_is_rejected(tag: str) -> None:
     assert "root" not in proc.stderr.lower()
 
 
+def test_target_key_name_is_rejected_before_root() -> None:
+    proc = _run(INSTALL, "--target-key", "Team:/tmp/key")
+    assert proc.returncode != 0
+    assert "lowercase" in proc.stderr
+    assert "root" not in proc.stderr.lower()
+
+
 def test_normal_tag_is_not_treated_as_dots() -> None:
     if os.geteuid() == 0:
         pytest.skip("this process is root")
@@ -138,3 +146,7 @@ def test_webhook_env_is_created_mode_0600_under_umask() -> None:
     assert '"--environment"' in text
     assert "CREDENTIALS_DIRECTORY" in text
     assert "systemctl enable --now orca-notify.service" in text
+    assert "/etc/orca-notify/credentials" in text
+    assert "credentials.conf" in text
+    assert "LoadCredential=" in text
+    assert "fanout: ok" in text

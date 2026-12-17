@@ -16,3 +16,21 @@ poll_interval_seconds = 5
 # Regexes matched against repo and workspace; matching agents are never reported.
 ignore = []
 # ignore = ["^scratch-", "-worker-[0-9]+$"]
+
+# --- Optional fan-out. Remove webhook_url if you use [[targets]]. ---
+# global_rate_limit = 200
+# subscriptions_path = "/etc/orca-notify/subscriptions.toml"
+# ops_target = "ops"
+# secrets_dir is unset by default (systemd LoadCredential). A later writer may
+# set it to a directory of the same 0600 files, for example under the state dir.
+# secrets_dir = "/var/lib/orca-notify/secrets"
+#
+# [[targets]]
+# name = "team-a"
+# url = "https://hooks.example.com/team-a"
+# credential = "team-a"
+#
+# [[targets]]
+# name = "ops"
+# url = "https://hooks.example.com/ops"
+# credential = "ops"

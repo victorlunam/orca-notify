@@ -100,6 +100,8 @@ def test_systemd_unit_is_hardened() -> None:
         "ExecStart=/usr/bin/python3 -m orca_notify run --config /etc/orca-notify/config.toml"
         in unit
     )
+    active = [line for line in unit.splitlines() if line.startswith("LoadCredential=")]
+    assert active == ["LoadCredential=webhook:/etc/orca-notify/webhook.env"]
 
 
 def test_no_ci_workflows() -> None:

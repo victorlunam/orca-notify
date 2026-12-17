@@ -69,11 +69,14 @@ Exactly these 13 keys (a golden test fails on any other key):
 - `event_id` = first 16 hex chars of
   `sha256(host|key|orcaSessionId|event_kind|state|updatedAt-or-lastSeenAt)`.
 - `burst`: same 13 keys with per-agent fields `null`, plus `count` (int) and `kinds` (list).
+  That is the single-webhook burst. Fan-out bursts are per target and add `repos`.
 - Never included: `title`, `lastAssistantMessage`, `worktreeId`, `kind`, terminal output, paths.
   `repo`/`workspace` can contain attacker-chosen branch names: receivers must treat every field
   as data, never as instructions. Fetch details yourself with `orca-ide agent read <orcaSessionId>`.
 
 ### Delivery
+
+With no `[[targets]]` table, delivery is one webhook:
 
 - One `https://` URL. Anything else is refused; redirects are never followed and proxy
   environment variables (`HTTPS_PROXY`, ...) are ignored, so the key only goes to that URL.
@@ -102,6 +105,15 @@ Exactly these 13 keys (a golden test fails on any other key):
 | `ignore` | `[]` (regexes on `repo`/`workspace`) | |
 | `state_dir` | `/var/lib/orca-notify` | `STATE_DIRECTORY` (systemd), `ORCA_NOTIFY_STATE_DIR` |
 | `schema` | `factory.orca-event/1` | |
+| `[[targets]]` | none (single webhook) | |
+| `subscriptions_path` | `/etc/orca-notify/subscriptions.toml` | |
+| `global_rate_limit` | `200` (fan-out only) | |
+| `ops_target` | none | |
+| `secrets_dir` | unset (`$CREDENTIALS_DIRECTORY`) | |
+
+`subscriptions_path`, `global_rate_limit`, and `ops_target` do nothing until `[[targets]]` is set.
+`secrets_dir`, when set, is the directory of credential files instead of `$CREDENTIALS_DIRECTORY`,
+including for the single webhook. Leave it unset to keep v0.2.0 credential loading.
 
 Unknown keys are rejected, so a secret cannot slip into this file by accident.
 
@@ -113,6 +125,120 @@ Unknown keys are rejected, so a secret cannot slip into this file by accident.
 
 The state file's `saved_at` doubles as a liveness heartbeat (rewritten at least every 5 minutes),
 so a restart after a long quiet period keeps its confirmed states instead of re-baselining.
+
+## Fan-out targets (optional)
+
+Without `[[targets]]`, behavior stays the single webhook above: one URL, one credential named
+`webhook`, state in `state_dir/state.json`, a 30/hour cap, and the v0.2.0 payload bytes
+(no extra fields). `webhook_url` and `[[targets]]` together are a config error.
+
+```toml
+[[targets]]
+name = "team-a"
+url = "https://hooks.example.com/team-a"
+credential = "team-a"
+
+[[targets]]
+name = "ops"
+url = "https://hooks.example.com/ops"
+credential = "ops"
+
+ops_target = "ops"
+global_rate_limit = 200
+subscriptions_path = "/etc/orca-notify/subscriptions.toml"
+```
+
+`credential` is an id, not a key. Each id is one root-owned `0600` file, one line
+`ORCA_NOTIFY_KEY=...`, loaded with systemd `LoadCredential=` (see the unit file and
+`scripts/install.sh --target-key`). The process reads `$CREDENTIALS_DIRECTORY/<id>`.
+Set `secrets_dir` only when a later writer should supply the same files from another
+directory (for example under the state dir). The daemon resolves ids through a
+`SecretSource`; delivery code does not open credential paths itself.
+
+### Subscriptions
+
+`/etc/orca-notify/subscriptions.toml` (mode `0644`, no secrets). See
+[`systemd/subscriptions.toml.example`](systemd/subscriptions.toml.example). The file is
+re-read when its bytes change. A broken file is rejected as a whole: the last valid
+snapshot stays in use and one error is logged. A file with no `subscriptions` key (empty, or
+comments only) is broken in that sense. `subscriptions = []` is the explicit way to clear every
+route. Write the file by creating a temporary file in the same directory and renaming it into
+place, so a crash cannot leave a truncated file as the live one. Entries use only these fields:
+
+| Field | Meaning |
+|---|---|
+| `target` | A name from `[[targets]]`. An unknown name rejects the file. |
+| `repo` | Repo name, or `*` for every event that has a repo. Compared with `casefold`. |
+| `workspace` | Optional glob. Narrows a repo match. Also case-insensitive. |
+
+A workspace glob without `repo` is rejected, except a folder workspace: omit `repo` and set
+`workspace` to a path or path glob (it contains `/`). That matches events whose `repo` is null.
+A target with no subscriptions logs a warning and receives nothing. `ops_target` is allowed to
+have none: it only receives stop notices, and that is not a warning.
+
+Matching uses the sanitized `repo` and `workspace` from the payload. An event that matches no
+subscription is dropped: one journal line (`event_unrouted`, with the day's count for that
+repo). There is no digest.
+
+The fan-out loop does not parse TOML. It calls a subscription store: `load` (refresh if the
+backing data changed), `list` (the current snapshot), and `validate` (check a document without
+installing it). The built-in store reads the TOML file. A later writer can persist the same
+`target` / `repo` / `workspace` document — `encode_document` produces it — including as a file
+under the state dir pointed at by `subscriptions_path`, without changing the fan-out loop.
+That writer has to replace the file atomically (temporary file, then rename) and keep this schema.
+The store rejects a truncated or key-less file and keeps the previous snapshot.
+
+### Limits
+
+Each target has its own outbox, dedup set, and 30/hour cap under `state_dir/targets/<name>/`.
+A global ceiling (`global_rate_limit`, default 200/hour) counts attempts across targets. Past
+either cap, that target's pending events collapse into one burst sent **to that target**. The
+burst lists the collapsed repos in `repos`. There is no global burst. Subscriber events keep
+the v0.2.0 keys and the same `event_id` on every target (receivers dedup on it). The target
+name is not added to those events.
+
+POSTs run one target after another, each with a 10s timeout. After a timeout that target is
+skipped for 2s, then 10s, then 60s (the cap). Later polls are not stuck behind it, and the other
+targets keep sending. The attempt that times out can still take the full 10s.
+
+### Stop behavior
+
+HTTP 401, 403, or 404 (or a refused redirect) stops **only that target**. A subscriptions reload
+does not resume it. It resumes when that target's `url` or `credential` changes, when the target
+is added again, or when the service restarts. A config reload also applies `ops_target` and
+`global_rate_limit`, and re-reads the subscriptions file against the new target set. Routes for a
+target that was removed are dropped (`subscription_target_removed`) and that target's outbox is
+discarded; later events for those routes are `event_unrouted`. Any other invalid file still keeps
+the last good routes. Other fields, including `subscriptions_path`, stay as they were and log
+`restart_required field=<name>` only when that field's new value changes. The journal gets an
+error. If `ops_target` names a
+target, that target gets one stop notice. The notice is marked sent only after the POST succeeds
+(or the receiver rejects it). A timeout or a network error is tried again later. A missing
+credential logs an error and sends that same notice once it succeeds. Other targets keep sending.
+A stopped ops target does not get a notice about itself.
+
+The ops notice is not a subscriber event and is not held to the 13-key allowlist. It has those
+13 keys plus `target` (the affected target's name). `event_kind` is `target_stopped`. The
+per-agent fields (`agent`, `state`, `repo`, `workspace`, `paneKey`, `orcaSessionId`, `hostId`,
+`updatedAt`) are null.
+
+### Shadow mode
+
+A catch-all (`repo = "*"`) can sit next to specific subscriptions. Both receive the event,
+with the same `event_id` and the same payload bytes. Receivers dedup on `event_id`.
+
+### Migration from one webhook
+
+1. Add `[[targets]]` for the current receiver (and any others). Use a generic `name` and
+   `credential` id.
+2. Remove `webhook_url`.
+3. Write `subscriptions.toml`. A single `repo = "*"` entry keeps the old "send everything"
+   behavior on that one target.
+4. Install the key with `sudo ./scripts/install.sh --keep-config --target-key team-a:/path/to/keyfile`
+   (the file holds the raw key or one `ORCA_NOTIFY_KEY=` line; the key is not a flag).
+5. Restart during a quiet period. Confirmed agent states in `state.json` are kept. Events still
+   in the old single-webhook outbox are not copied into a target, so they are dropped at cutover.
+   New events use `state_dir/targets/<name>/`.
 
 ## Install
 
@@ -144,6 +270,7 @@ sudo ./scripts/install.sh \
 | `--env-name` | Orca environment (env `ORCA_NOTIFY_ENV_NAME`, default `orca-local`) |
 | `--host` | Host label (env `ORCA_NOTIFY_HOST`, default: short hostname) |
 | `--key-file` | Read the webhook key from a file |
+| `--target-key` | Install one fan-out credential file (`name:path`, repeatable) |
 | `--keep-config` | Do not overwrite `config.toml` |
 | `--no-start` | Reload systemd and run selftest, but do not enable or start |
 | `--pair` | Pair with an Orca server (needs `--orca-user` and `--orca-address`) |
@@ -236,9 +363,11 @@ orca-ide pair revoke <device-id>
 
 ### Webhook key
 
-The key lives in `/etc/orca-notify/webhook.env`, `root:root 0600`, one line
+The single-webhook key lives in `/etc/orca-notify/webhook.env`, `root:root 0600`, one line
 `ORCA_NOTIFY_KEY=...`. systemd hands it to the service with `LoadCredential=`; the daemon reads
-`$CREDENTIALS_DIRECTORY/webhook`. Write it from your own shell so it never lands in history:
+`$CREDENTIALS_DIRECTORY/webhook`. Fan-out uses the same file format, one file per credential id
+under `/etc/orca-notify/credentials/<id>` (`--target-key` or the command below). Write it from
+your own shell so it never lands in history:
 
 ```sh
 read -rs K; printf 'ORCA_NOTIFY_KEY=%s\n' "$K" | \

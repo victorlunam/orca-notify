@@ -19,9 +19,14 @@ Environment=HOME=/var/lib/orca-notify
 # Environment=ORCA_HOST=build-vm-1
 ExecStart=/usr/bin/python3 -m orca_notify run --config /etc/orca-notify/config.toml
 
-# Webhook key: root:root 0600 file with one line ORCA_NOTIFY_KEY=...
+# Single-webhook key: root:root 0600 file, one line ORCA_NOTIFY_KEY=...
 # The process reads it from $CREDENTIALS_DIRECTORY/webhook.
 LoadCredential=webhook:/etc/orca-notify/webhook.env
+# Fan-out uses one credential id per target, still root:root 0600, still
+# ORCA_NOTIFY_KEY=..., never a secret in this unit. install.sh writes the
+# lines to orca-notify.service.d/credentials.conf, for example:
+#   LoadCredential=team-a:/etc/orca-notify/credentials/team-a
+#   LoadCredential=ops:/etc/orca-notify/credentials/ops
 
 StateDirectory=orca-notify
 StateDirectoryMode=0700

@@ -1,0 +1,22 @@
+# /etc/orca-notify/subscriptions.toml — no secrets (mode 0644).
+# Schema is only target, repo, and workspace. Match is the event's repo,
+# optionally narrowed by a workspace glob. repo = "*" is a catch-all.
+# A workspace glob without a repo is rejected unless it is a folder workspace
+# (the pattern contains "/"), which matches events whose repo is null.
+
+[[subscriptions]]
+target = "team-a"
+repo = "my-app"
+workspace = "fix-*"
+
+[[subscriptions]]
+target = "team-a"
+repo = "other-app"
+
+[[subscriptions]]
+target = "team-b"
+workspace = "notes/*"
+
+[[subscriptions]]
+target = "shadow"
+repo = "*"
